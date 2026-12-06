@@ -5,6 +5,9 @@ edition = "2021"
 default-run = "switchenv"
 description = "Windows desktop environment variable profile switcher"
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dependencies]
 cpui = "=0.1.3"
 rusqlite = { version = "0.32", features = ["bundled"] }
