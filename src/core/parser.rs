@@ -1,4 +1,5 @@
 use crate::core::model::{is_path_key, normalize_key, VarAction};
+use crate::i18n::{is_en, tr};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +19,11 @@ pub struct ParseError {
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "第 {} 行：{}", self.line, self.message)
+        if is_en() {
+            write!(f, "Line {}: {}", self.line, self.message)
+        } else {
+            write!(f, "第 {} 行：{}", self.line, self.message)
+        }
     }
 }
 
@@ -28,12 +33,19 @@ impl std::error::Error for ParseError {}
 pub fn validate_var_key(key: &str) -> Result<(), (ParseErrorKind, String)> {
     let trimmed = key.trim();
     if trimmed.is_empty() {
-        return Err((ParseErrorKind::InvalidKey, "变量名不能为空".to_string()));
+        return Err((
+            ParseErrorKind::InvalidKey,
+            tr("变量名不能为空", "Variable name cannot be empty").to_string(),
+        ));
     }
     if is_path_key(trimmed) {
         return Err((
             ParseErrorKind::ReservedPathKey,
-            "Path 请通过专用「编辑 Path」入口管理".to_string(),
+            tr(
+                "Path 请通过专用「编辑 Path」入口管理",
+                "Manage Path via the dedicated \"Edit Path\" editor",
+            )
+            .to_string(),
         ));
     }
     let bytes = trimmed.as_bytes();
@@ -42,13 +54,18 @@ pub fn validate_var_key(key: &str) -> Result<(), (ParseErrorKind, String)> {
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
     if !first_ok || !rest_ok {
-        return Err((
-            ParseErrorKind::InvalidKey,
+        let msg = if is_en() {
+            format!(
+                "Invalid variable name \"{}\"; must match [A-Za-z_][A-Za-z0-9_]*",
+                trimmed
+            )
+        } else {
             format!(
                 "变量名 \"{}\" 不合法，须匹配 [A-Za-z_][A-Za-z0-9_]*",
                 trimmed
-            ),
-        ));
+            )
+        };
+        return Err((ParseErrorKind::InvalidKey, msg));
     }
     Ok(())
 }
@@ -82,7 +99,11 @@ pub fn parse_profile_text_with_path(text: &str) -> Result<ParsedProfileText, Vec
                 errors.push(ParseError {
                     line: line_no,
                     kind: ParseErrorKind::InvalidSyntax,
-                    message: "unset 语句只能指定一个变量名".to_string(),
+                    message: tr(
+                        "unset 语句只能指定一个变量名",
+                        "unset expects a single variable name",
+                    )
+                    .to_string(),
                 });
                 continue;
             }
@@ -90,8 +111,11 @@ pub fn parse_profile_text_with_path(text: &str) -> Result<ParsedProfileText, Vec
                 errors.push(ParseError {
                     line: line_no,
                     kind: ParseErrorKind::ReservedPathKey,
-                    message: "不能移除整个用户 Path。如需清除前置目录，请删除或注释 PATH 行"
-                        .to_string(),
+                    message: tr(
+                        "不能移除整个用户 Path。如需清除前置目录，请删除或注释 PATH 行",
+                        "Cannot unset the entire user Path. Remove or comment out the PATH line instead",
+                    )
+                    .to_string(),
                 });
                 continue;
             }
@@ -124,7 +148,11 @@ pub fn parse_profile_text_with_path(text: &str) -> Result<ParsedProfileText, Vec
                     errors.push(ParseError {
                         line: line_no,
                         kind: ParseErrorKind::EmptyValueUseUnset,
-                        message: "PATH 值不能为空。如需清除前置目录，请删除或注释该行".to_string(),
+                        message: tr(
+                            "PATH 值不能为空。如需清除前置目录，请删除或注释该行",
+                            "PATH value cannot be empty. Remove or comment out this line instead",
+                        )
+                        .to_string(),
                     });
                     continue;
                 }
@@ -145,13 +173,21 @@ pub fn parse_profile_text_with_path(text: &str) -> Result<ParsedProfileText, Vec
                 continue;
             }
             if raw_val.is_empty() || raw_val.contains('\0') {
+                let message = if is_en() {
+                    format!(
+                        "Value for \"{}\" cannot be empty or contain NUL; use `unset {}` to remove user value",
+                        key, key
+                    )
+                } else {
+                    format!(
+                        "变量 \"{}\" 的值不能为空或包含 NUL；如需移除用户值，请使用 `unset {}`",
+                        key, key
+                    )
+                };
                 errors.push(ParseError {
                     line: line_no,
                     kind: ParseErrorKind::EmptyValueUseUnset,
-                    message: format!(
-                        "变量 \"{}\" 的值不能为空或包含 NUL；如需移除用户值，请使用 `unset {}`",
-                        key, key
-                    ),
+                    message,
                 });
                 continue;
             }
@@ -170,7 +206,11 @@ pub fn parse_profile_text_with_path(text: &str) -> Result<ParsedProfileText, Vec
             errors.push(ParseError {
                 line: line_no,
                 kind: ParseErrorKind::InvalidSyntax,
-                message: "格式应为 `KEY=VALUE` 或 `unset KEY`".to_string(),
+                message: tr(
+                    "格式应为 `KEY=VALUE` 或 `unset KEY`",
+                    "Expected `KEY=VALUE` or `unset KEY`",
+                )
+                .to_string(),
             });
         }
     }

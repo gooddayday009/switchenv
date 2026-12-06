@@ -1,4 +1,5 @@
 use crate::core::model::{BaselineValue, RegType, RegistryValue};
+use crate::i18n::{is_en, tr};
 use std::collections::{BTreeMap, HashSet};
 
 /// Common developer tools checked statically in Path hit preview (never executed).
@@ -121,48 +122,84 @@ impl PathPreview {
 pub fn validate_path_syntax(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("路径不能为空".to_string());
+        return Err(tr("路径不能为空", "Path cannot be empty").to_string());
     }
     if trimmed.chars().any(|c| c.is_control()) {
-        return Err("路径包含控制字符".to_string());
+        return Err(tr("路径包含控制字符", "Path contains control characters").to_string());
     }
     if trimmed.contains(';') {
-        return Err("单个目录项不能包含分号 `;`".to_string());
+        return Err(tr(
+            "单个目录项不能包含分号 `;`",
+            "Directory entry cannot contain semicolon `;`",
+        )
+        .to_string());
     }
     if trimmed.contains('"') {
-        return Err("目录项不能包含引号 `\"`".to_string());
+        return Err(tr(
+            "目录项不能包含引号 `\"`",
+            "Directory entry cannot contain quotes `\"`",
+        )
+        .to_string());
     }
     if trimmed.contains('%') {
-        return Err("新增目录不支持 `%VAR%` 引用，请使用真实本地目录".to_string());
+        return Err(tr(
+            "新增目录不支持 `%VAR%` 引用，请使用真实本地目录",
+            "Prepend entries cannot contain `%VAR%` references; use an actual local directory",
+        )
+        .to_string());
     }
     if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
-        return Err("不支持设备路径（\\\\?\\ 或 \\\\.\\）".to_string());
+        return Err(tr(
+            "不支持设备路径（\\\\?\\ 或 \\\\.\\）",
+            "Device paths (\\\\?\\ or \\\\.\\) are not supported",
+        )
+        .to_string());
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("不支持 UNC 网络路径".to_string());
+        return Err(tr("不支持 UNC 网络路径", "UNC network paths are not supported").to_string());
     }
     if trimmed.starts_with('\\') || trimmed.starts_with('/') {
-        return Err("不支持根相对路径，请使用带盘符的完整本地路径".to_string());
+        return Err(tr(
+            "不支持根相对路径，请使用带盘符的完整本地路径",
+            "Root-relative paths are not supported; use a full local path with drive letter",
+        )
+        .to_string());
     }
 
     let bytes = trimmed.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        return Err("不支持相对路径，请使用带盘符的绝对路径（如 D:\\Tools\\bin）".to_string());
+        return Err(tr(
+            "不支持相对路径，请使用带盘符的绝对路径（如 D:\\Tools\\bin）",
+            "Relative paths are not supported; use an absolute path with drive letter (e.g., D:\\Tools\\bin)",
+        )
+        .to_string());
     }
     if bytes[2] != b'\\' && bytes[2] != b'/' {
-        return Err("不支持盘符相对路径（如 C:tools）".to_string());
+        return Err(tr(
+            "不支持盘符相对路径（如 C:tools）",
+            "Drive-relative paths (e.g., C:tools) are not supported",
+        )
+        .to_string());
     }
 
     // Reject drive root like `C:\` or `C:\   `
     let after_drive = trimmed[3..].trim_matches(|c| c == '\\' || c == '/');
     if after_drive.is_empty() {
-        return Err("不能直接将盘符根目录添加到 Path".to_string());
+        return Err(tr(
+            "不能直接将盘符根目录添加到 Path",
+            "Cannot add a drive root directory directly to Path",
+        )
+        .to_string());
     }
 
     // Reject `.` or `..` path segments
     for seg in trimmed[3..].split(|c| c == '\\' || c == '/') {
         if seg == "." || seg == ".." {
-            return Err("路径不能包含 `.` 或 `..` 相对片段".to_string());
+            return Err(tr(
+                "路径不能包含 `.` 或 `..` 相对片段",
+                "Path cannot contain `.` or `..` segments",
+            )
+            .to_string());
         }
     }
 
@@ -247,7 +284,7 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: "目录不存在".to_string(),
+                        reason: tr("目录不存在", "Directory does not exist").to_string(),
                     },
                 });
                 continue;
@@ -257,7 +294,7 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: "目标路径不是目录".to_string(),
+                        reason: tr("目标路径不是目录", "Target path is not a directory").to_string(),
                     },
                 });
                 continue;
@@ -267,7 +304,11 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: format!("目录元数据不可读：{}", e),
+                        reason: if is_en() {
+                            format!("Directory metadata unreadable: {}", e)
+                        } else {
+                            format!("目录元数据不可读：{}", e)
+                        },
                     },
                 });
                 continue;
@@ -279,7 +320,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Blocked {
-                    reason: "路径链包含符号链接或重解析点（已按保守规则阻止）".to_string(),
+                    reason: tr(
+                        "路径链包含符号链接或重解析点（已按保守规则阻止）",
+                        "Path chain contains a symlink or reparse point (blocked for safety)",
+                    )
+                    .to_string(),
                 },
             });
             continue;
@@ -292,7 +337,8 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: "不支持映射网络盘".to_string(),
+                        reason: tr("不支持映射网络盘", "Mapped network drives are not supported")
+                            .to_string(),
                     },
                 });
                 continue;
@@ -302,7 +348,8 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: "不支持可移动存储盘".to_string(),
+                        reason: tr("不支持可移动存储盘", "Removable drives are not supported")
+                            .to_string(),
                     },
                 });
                 continue;
@@ -312,7 +359,11 @@ pub fn evaluate_path_preview(
                 validations.push(PathEntryValidation {
                     raw: raw.clone(),
                     status: PathEntryStatus::Blocked {
-                        reason: "无法确认目录位于本地固定卷".to_string(),
+                        reason: tr(
+                            "无法确认目录位于本地固定卷",
+                            "Cannot confirm directory resides on a fixed local drive",
+                        )
+                        .to_string(),
                     },
                 });
                 continue;
@@ -324,7 +375,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Blocked {
-                    reason: "无法可靠验证目录权限来源，已保守阻止".to_string(),
+                    reason: tr(
+                        "无法可靠验证目录权限来源，已保守阻止",
+                        "Cannot reliably verify directory ACL permissions (blocked for safety)",
+                    )
+                    .to_string(),
                 },
             });
             continue;
@@ -335,7 +390,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Blocked {
-                    reason: "目录可被宽泛用户组或其他普通用户写入，存在劫持风险".to_string(),
+                    reason: tr(
+                        "目录可被宽泛用户组或其他普通用户写入，存在劫持风险",
+                        "Directory is writable by broad user groups (hijacking risk)",
+                    )
+                    .to_string(),
                 },
             });
             continue;
@@ -346,7 +405,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Blocked {
-                    reason: "路径链上的上级目录可被宽泛用户组替换或删除".to_string(),
+                    reason: tr(
+                        "路径链上的上级目录可被宽泛用户组替换或删除",
+                        "An ancestor directory can be replaced or deleted by broad user groups",
+                    )
+                    .to_string(),
                 },
             });
             continue;
@@ -357,8 +420,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Duplicate {
-                    reason: "与现有系统或用户 Path 指向同一目录，本次新增将跳过以保留原顺序"
-                        .to_string(),
+                    reason: tr(
+                        "与现有系统或用户 Path 指向同一目录，本次新增将跳过以保留原顺序",
+                        "Points to an existing System or User Path directory; skipped to preserve order",
+                    )
+                    .to_string(),
                     identity: inspected.identity,
                 },
             });
@@ -369,7 +435,11 @@ pub fn evaluate_path_preview(
             validations.push(PathEntryValidation {
                 raw: raw.clone(),
                 status: PathEntryStatus::Duplicate {
-                    reason: "与前面已添加的目录重复，本次新增将跳过".to_string(),
+                    reason: tr(
+                        "与前面已添加的目录重复，本次新增将跳过",
+                        "Duplicate of an earlier entry; skipped",
+                    )
+                    .to_string(),
                     identity: inspected.identity,
                 },
             });
@@ -409,10 +479,17 @@ pub fn evaluate_path_preview(
     let length_error = composed_user_path.as_ref().and_then(|s| {
         if s.chars().count() > MAX_ENV_VALUE_LEN {
             has_blocking_errors = true;
-            Some(format!(
-                "合成后的用户 Path 超过 8,191 字符限制（当前 {} 字符）",
-                s.chars().count()
-            ))
+            Some(if is_en() {
+                format!(
+                    "Composed user Path exceeds 8,191 characters (currently {})",
+                    s.chars().count()
+                )
+            } else {
+                format!(
+                    "合成后的用户 Path 超过 8,191 字符限制（当前 {} 字符）",
+                    s.chars().count()
+                )
+            })
         } else {
             None
         }

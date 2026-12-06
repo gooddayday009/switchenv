@@ -5,6 +5,7 @@ use crate::core::model::{
     AppSettings, AppliedState, BackupKind, BackupPayload, ConfirmationRecord, HistoryActionKind,
     HistoryEntry, PendingRecovery, Profile,
 };
+use crate::i18n::{is_en, tr};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -185,16 +186,28 @@ impl Storage {
 
     fn check_writable(&self) -> Result<(), EngineError> {
         if let Some(ref err) = *self.read_only_error.lock().unwrap() {
-            return Err(EngineError::Storage(format!(
-                "数据库处于只读保护状态（{}），已保留原数据库文件",
-                err
-            )));
+            let msg = if is_en() {
+                format!(
+                    "Database is in read-only protection mode ({}); original database file has been preserved",
+                    err
+                )
+            } else {
+                format!(
+                    "数据库处于只读保护状态（{}），已保留原数据库文件",
+                    err
+                )
+            };
+            return Err(EngineError::Storage(msg));
         }
         Ok(())
     }
 
     fn mark_decrypt_error(&self, context: &str, err: &str) -> EngineError {
-        let msg = format!("解密 {} 失败（{}）", context, err);
+        let msg = if is_en() {
+            format!("Failed to decrypt {} ({})", context, err)
+        } else {
+            format!("解密 {} 失败（{}）", context, err)
+        };
         *self.read_only_error.lock().unwrap() = Some(msg.clone());
         EngineError::Storage(msg)
     }
@@ -230,24 +243,45 @@ impl Storage {
         if count > 0 {
             return Ok(());
         }
-        self.create_profile(
-            "开发环境",
-            "本地开发 API、日志级别和调试配置",
-            "# 本地开发环境\nAPI_BASE_URL=http://127.0.0.1:8080\nAPP_ENV=development\nLOG_LEVEL=debug",
-            Vec::new(),
-        )?;
-        self.create_profile(
-            "联调环境",
-            "测试服务器 API 与联调参数",
-            "# 联调测试环境\nAPI_BASE_URL=https://staging-api.example.internal\nAPP_ENV=staging\nLOG_LEVEL=info",
-            Vec::new(),
-        )?;
-        self.create_profile(
-            "命令行代理",
-            "临时启用本地 HTTP/HTTPS 代理，任务结束后停用恢复",
-            "# 临时代理配置\nHTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1",
-            Vec::new(),
-        )?;
+        if is_en() {
+            self.create_profile(
+                "Development",
+                "Local dev API, log level, and debug settings",
+                "# Local development environment\nAPI_BASE_URL=http://127.0.0.1:8080\nAPP_ENV=development\nLOG_LEVEL=debug",
+                Vec::new(),
+            )?;
+            self.create_profile(
+                "Staging",
+                "Staging server API and integration parameters",
+                "# Staging environment\nAPI_BASE_URL=https://staging-api.example.internal\nAPP_ENV=staging\nLOG_LEVEL=info",
+                Vec::new(),
+            )?;
+            self.create_profile(
+                "CLI Proxy",
+                "Temporary local HTTP/HTTPS proxy; deactivate to restore",
+                "# Temporary proxy configuration\nHTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1",
+                Vec::new(),
+            )?;
+        } else {
+            self.create_profile(
+                "开发环境",
+                "本地开发 API、日志级别和调试配置",
+                "# 本地开发环境\nAPI_BASE_URL=http://127.0.0.1:8080\nAPP_ENV=development\nLOG_LEVEL=debug",
+                Vec::new(),
+            )?;
+            self.create_profile(
+                "联调环境",
+                "测试服务器 API 与联调参数",
+                "# 联调测试环境\nAPI_BASE_URL=https://staging-api.example.internal\nAPP_ENV=staging\nLOG_LEVEL=info",
+                Vec::new(),
+            )?;
+            self.create_profile(
+                "命令行代理",
+                "临时启用本地 HTTP/HTTPS 代理，任务结束后停用恢复",
+                "# 临时代理配置\nHTTP_PROXY=http://127.0.0.1:7890\nHTTPS_PROXY=http://127.0.0.1:7890\nNO_PROXY=localhost,127.0.0.1",
+                Vec::new(),
+            )?;
+        }
         Ok(())
     }
 
@@ -399,7 +433,7 @@ impl Storage {
         self.check_writable()?;
         let old = self
             .get_profile(profile_id)?
-            .ok_or_else(|| EngineError::Storage("找不到指定方案".to_string()))?;
+            .ok_or_else(|| EngineError::Storage(tr("找不到指定方案", "Profile not found").to_string()))?;
 
         if old.raw_text == new_raw_text && old.path_entries == new_path_entries {
             return Ok(old);
@@ -423,7 +457,14 @@ impl Storage {
         let backup_enc = self.encrypt_json(&backup_payload)?;
 
         let summary = summary_override.unwrap_or_else(|| {
-            format!("保存方案「{}」（修订 v{} → v{}）", old.name, old.revision, new_rev)
+            if is_en() {
+                format!(
+                    "Saved profile \"{}\" (rev v{} -> v{})",
+                    old.name, old.revision, new_rev
+                )
+            } else {
+                format!("保存方案「{}」（修订 v{} → v{}）", old.name, old.revision, new_rev)
+            }
         });
 
         let mut conn = self.conn.lock().unwrap();
@@ -501,8 +542,16 @@ impl Storage {
     pub fn duplicate_profile(&self, profile_id: &str) -> Result<Profile, EngineError> {
         let src = self
             .get_profile(profile_id)?
-            .ok_or_else(|| EngineError::Storage("找不到要复制的方案".to_string()))?;
-        let copy_name = format!("{} (副本)", src.name);
+            .ok_or_else(|| {
+                EngineError::Storage(
+                    tr("找不到要复制的方案", "Profile to duplicate not found").to_string(),
+                )
+            })?;
+        let copy_name = if is_en() {
+            format!("{} (Copy)", src.name)
+        } else {
+            format!("{} (副本)", src.name)
+        };
         self.create_profile(&copy_name, &src.note, &src.raw_text, src.path_entries)
     }
 
@@ -511,7 +560,11 @@ impl Storage {
         if let Some(applied) = self.load_applied_state()? {
             if applied.profile_id == profile_id {
                 return Err(EngineError::Blocked(
-                    "不能删除正在启用的方案，请先停用后再删除".to_string(),
+                    tr(
+                        "不能删除正在启用的方案，请先停用后再删除",
+                        "Cannot delete the active profile. Deactivate it first.",
+                    )
+                    .to_string(),
                 ));
             }
         }
@@ -577,7 +630,11 @@ impl Storage {
                 BackupKind::SystemEnvSnapshot,
             ),
             BackupPayload::ProfileContent { profile_name, .. } => (
-                format!("手动备份方案「{}」", profile_name),
+                if is_en() {
+                    format!("Manual backup of profile \"{}\"", profile_name)
+                } else {
+                    format!("手动备份方案「{}」", profile_name)
+                },
                 "ProfileContent",
                 BackupKind::ProfileContent,
             ),

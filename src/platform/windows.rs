@@ -1,6 +1,7 @@
 use crate::core::engine::{BroadcastResult, EngineError, EnvStore};
 use crate::core::model::{normalize_key, BaselineValue, RegType, RegistryValue};
 use crate::core::path::{DirInspectError, DriveKind, InspectedDir, PathInspector};
+use crate::i18n::{is_en, tr};
 use crate::platform::{TrayEvent, TrayStateSnapshot};
 use crate::storage::CryptoProvider;
 use cpui::Waker;
@@ -292,7 +293,11 @@ impl WindowsEnvStore {
             if status == ERROR_ACCESS_DENIED {
                 return Err(EngineError::RegistryWrite {
                     key: self.system_subkey.clone(),
-                    message: "需要管理员权限才能修改系统级环境变量，请点击「以管理员身份重启」".to_string(),
+                    message: tr(
+                        "需要管理员权限才能修改系统级环境变量，请点击「以管理员身份重启」",
+                        "Administrator privileges are required to modify System environment variables. Click \"Restart as Admin\".",
+                    )
+                    .to_string(),
                 });
             }
             if status != ERROR_SUCCESS {
@@ -377,7 +382,11 @@ impl EnvStore for WindowsEnvStore {
             if status == ERROR_ACCESS_DENIED {
                 return Err(EngineError::RegistryWrite {
                     key: val.name.clone(),
-                    message: "需要管理员权限才能修改系统级环境变量".to_string(),
+                    message: tr(
+                        "需要管理员权限才能修改系统级环境变量",
+                        "Administrator privileges are required to modify System environment variables",
+                    )
+                    .to_string(),
                 });
             }
             if status != ERROR_SUCCESS {
@@ -401,7 +410,11 @@ impl EnvStore for WindowsEnvStore {
             } else if status == ERROR_ACCESS_DENIED {
                 Err(EngineError::RegistryWrite {
                     key: key.to_string(),
-                    message: "需要管理员权限才能删除系统级环境变量".to_string(),
+                    message: tr(
+                        "需要管理员权限才能删除系统级环境变量",
+                        "Administrator privileges are required to delete System environment variables",
+                    )
+                    .to_string(),
                 })
             } else {
                 Err(EngineError::RegistryWrite {
@@ -514,11 +527,25 @@ pub fn launch_verification_powershell(active_profile_name: Option<&str>) -> Resu
         env_res.map_err(|e| format!("CreateEnvironmentBlock 失败：{}", e))?;
 
         let banner = match active_profile_name {
-            Some(name) => format!(
-                "Write-Host '=== SwitchEnv 验证终端（已应用：{}）===' -ForegroundColor Cyan; Write-Host '此窗口使用 CreateEnvironmentBlock(bInherit=FALSE) 启动，反映最新 Windows 用户环境。已打开的其他终端/IDE 不受影响。' -ForegroundColor DarkGray",
-                name.replace('\'', "''")
-            ),
-            None => "Write-Host '=== SwitchEnv 验证终端（当前未启用方案）===' -ForegroundColor Cyan; Write-Host '此窗口使用最新 Windows 用户环境启动。' -ForegroundColor DarkGray".to_string(),
+            Some(name) => {
+                let escaped = name.replace('\'', "''");
+                if is_en() {
+                    format!(
+                        "Write-Host '=== SwitchEnv Verification Terminal (Active: {}) ===' -ForegroundColor Cyan; Write-Host 'Launched with CreateEnvironmentBlock(bInherit=FALSE) reflecting the latest Windows user environment. Existing terminals/IDEs are unaffected.' -ForegroundColor DarkGray",
+                        escaped
+                    )
+                } else {
+                    format!(
+                        "Write-Host '=== SwitchEnv 验证终端（已应用：{}）===' -ForegroundColor Cyan; Write-Host '此窗口使用 CreateEnvironmentBlock(bInherit=FALSE) 启动，反映最新 Windows 用户环境。已打开的其他终端/IDE 不受影响。' -ForegroundColor DarkGray",
+                        escaped
+                    )
+                }
+            }
+            None => tr(
+                "Write-Host '=== SwitchEnv 验证终端（当前未启用方案）===' -ForegroundColor Cyan; Write-Host '此窗口使用最新 Windows 用户环境启动。' -ForegroundColor DarkGray",
+                "Write-Host '=== SwitchEnv Verification Terminal (No Active Profile) ===' -ForegroundColor Cyan; Write-Host 'Launched with the latest Windows user environment.' -ForegroundColor DarkGray",
+            )
+            .to_string(),
         };
 
         let app_w = to_wide_nul(&ps_exe.to_string_lossy());
@@ -967,7 +994,11 @@ pub fn relaunch_as_admin() -> Result<(), String> {
             SW_SHOW,
         );
         if (res.0 as isize) <= 32 {
-            return Err("未完成管理员提权（可能已取消 UAC 确认）".to_string());
+            return Err(tr(
+                "未完成管理员提权（可能已取消 UAC 确认）",
+                "Administrator elevation did not complete (UAC prompt may have been canceled)",
+            )
+            .to_string());
         }
     }
     Ok(())
@@ -1074,21 +1105,34 @@ pub fn fetch_latest_github_release(repo: &str) -> Result<LatestReleaseInfo, Stri
         .map_err(|e| format!("无法调用网络请求：{}", e))?;
 
     if !output.status.success() {
-        return Err("检查更新失败，请检查网络连接".to_string());
+        return Err(tr(
+            "检查更新失败，请检查网络连接",
+            "Update check failed. Please check your network connection.",
+        )
+        .to_string());
     }
 
     let body = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|_| "解析 GitHub 版本信息失败".to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| {
+        tr(
+            "解析 GitHub 版本信息失败",
+            "Failed to parse GitHub release metadata",
+        )
+        .to_string()
+    })?;
 
     let Some(tag_name) = json.get("tag_name").and_then(|v| v.as_str()) else {
         if let Some(msg) = json.get("message").and_then(|v| v.as_str()) {
             if msg.contains("Not Found") {
-                return Err("仓库尚未发布稳定版本".to_string());
+                return Err(tr(
+                    "仓库尚未发布稳定版本",
+                    "No stable release published yet",
+                )
+                .to_string());
             }
-            return Err(format!("GitHub API 返回：{}", msg));
+            return Err(format!("GitHub API: {}", msg));
         }
-        return Err("未找到已发布的稳定版本".to_string());
+        return Err(tr("未找到已发布的稳定版本", "No published release found").to_string());
     };
 
     let html_url = json
@@ -1164,7 +1208,7 @@ impl WindowsTray {
             .get_or_init(|| {
                 Arc::new(TrayShared {
                     state: Mutex::new(TrayStateSnapshot {
-                        status_text: "SwitchEnv · 未启用".to_string(),
+                        status_text: tr("SwitchEnv · 未启用", "SwitchEnv · Inactive").to_string(),
                         profiles: Vec::new(),
                         has_active: false,
                     }),
@@ -1385,7 +1429,11 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     for (idx, p) in snapshot.profiles.iter().enumerate() {
         let label = if p.is_active {
-            format!("{}（已应用）", p.name)
+            if is_en() {
+                format!("{} (Active)", p.name)
+            } else {
+                format!("{}（已应用）", p.name)
+            }
         } else {
             p.name.clone()
         };
@@ -1404,7 +1452,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     }
 
     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-    let stop_w = to_wide_nul("停用当前方案");
+    let stop_w = to_wide_nul(tr("停用当前方案", "Deactivate Current Profile"));
     let stop_flags = if snapshot.has_active {
         MF_STRING
     } else {
@@ -1412,10 +1460,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
     let _ = AppendMenuW(hmenu, stop_flags, MENU_CMD_STOP, PCWSTR(stop_w.as_ptr()));
 
-    let open_w = to_wide_nul("打开主窗口");
+    let open_w = to_wide_nul(tr("打开主窗口", "Open SwitchEnv"));
     let _ = AppendMenuW(hmenu, MF_STRING, MENU_CMD_OPEN, PCWSTR(open_w.as_ptr()));
 
-    let exit_w = to_wide_nul("退出 SwitchEnv");
+    let exit_w = to_wide_nul(tr("退出 SwitchEnv", "Exit SwitchEnv"));
     let _ = AppendMenuW(hmenu, MF_STRING, MENU_CMD_EXIT, PCWSTR(exit_w.as_ptr()));
 
     let mut pt = POINT::default();

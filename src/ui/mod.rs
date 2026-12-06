@@ -1,5 +1,8 @@
 pub mod icon;
+mod undo;
 mod views;
+
+use undo::TextUndoHistory;
 
 use crate::core::engine::SwitchPlan;
 use crate::core::model::{
@@ -13,6 +16,7 @@ use crate::core::parser::{
 };
 use crate::core::path::PathPreview;
 use crate::core::transfer::{parse_import_content, serialize_export, ExportFormat};
+use crate::i18n::{is_en, set_language, tr};
 use crate::platform::windows::{
     hide_main_window, relaunch_as_admin, restore_main_window, WindowsTray,
 };
@@ -239,6 +243,7 @@ pub struct SwitchEnvApp {
     // Profile Editor state (per-profile unsaved drafts like prototype)
     pub editor_mode: EditorMode,
     pub drafts: HashMap<String, String>,
+    pub text_histories: HashMap<String, TextUndoHistory>,
     pub text_draft: String,
     pub text_error: Option<String>,
     pub text_status: Option<String>,
@@ -249,6 +254,7 @@ pub struct SwitchEnvApp {
     pub path_mode: PathEditMode,
     pub path_draft: Vec<String>,
     pub path_text_draft: String,
+    pub path_text_history: TextUndoHistory,
     pub path_input: String,
     pub path_preview: Option<PathPreview>,
 
@@ -318,6 +324,7 @@ impl SwitchEnvApp {
             rename_name: String::new(),
             editor_mode: EditorMode::Table,
             drafts: HashMap::new(),
+            text_histories: HashMap::new(),
             text_draft: String::new(),
             text_error: None,
             text_status: None,
@@ -326,6 +333,7 @@ impl SwitchEnvApp {
             path_mode: PathEditMode::List,
             path_draft: Vec::new(),
             path_text_draft: String::new(),
+            path_text_history: TextUndoHistory::default(),
             path_input: String::new(),
             path_preview: None,
             pending_diff: None,
@@ -376,8 +384,72 @@ impl SwitchEnvApp {
         self.sidebar_error = None;
         if let Some(draft) = self.drafts.get(&id).cloned() {
             self.text_draft = draft;
+            self.text_histories
+                .entry(id)
+                .or_insert_with(|| TextUndoHistory::new(self.text_draft.clone()));
         } else if let Some(p) = self.selected_profile().cloned() {
-            self.text_draft = p.raw_text;
+            self.text_draft = p.raw_text.clone();
+            let hist = self
+                .text_histories
+                .entry(id)
+                .or_insert_with(|| TextUndoHistory::new(p.raw_text.clone()));
+            if hist.current() != p.raw_text {
+                hist.reset(p.raw_text);
+            }
+        }
+    }
+
+    pub fn reset_text_history_for(&mut self, profile_id: &str, value: &str) {
+        self.text_histories
+            .insert(profile_id.to_string(), TextUndoHistory::new(value.to_string()));
+    }
+
+    pub fn record_text_edit(&mut self, force_new_step: bool) {
+        if let Some(id) = self.selected_profile_id.clone() {
+            let initial = self
+                .selected_profile()
+                .map(|p| p.raw_text.clone())
+                .unwrap_or_default();
+            let hist = self
+                .text_histories
+                .entry(id)
+                .or_insert_with(|| TextUndoHistory::new(initial));
+            hist.record(&self.text_draft, force_new_step);
+        }
+        self.track_text_draft();
+    }
+
+    pub fn can_undo_text_draft(&self) -> bool {
+        self.selected_profile_id
+            .as_deref()
+            .and_then(|id| self.text_histories.get(id))
+            .is_some_and(TextUndoHistory::can_undo)
+    }
+
+    pub fn can_redo_text_draft(&self) -> bool {
+        self.selected_profile_id
+            .as_deref()
+            .and_then(|id| self.text_histories.get(id))
+            .is_some_and(TextUndoHistory::can_redo)
+    }
+
+    pub fn undo_text_draft(&mut self) {
+        let Some(id) = self.selected_profile_id.clone() else {
+            return;
+        };
+        if let Some(prev) = self.text_histories.get_mut(&id).and_then(TextUndoHistory::undo) {
+            self.text_draft = prev;
+            self.track_text_draft();
+        }
+    }
+
+    pub fn redo_text_draft(&mut self) {
+        let Some(id) = self.selected_profile_id.clone() else {
+            return;
+        };
+        if let Some(next) = self.text_histories.get_mut(&id).and_then(TextUndoHistory::redo) {
+            self.text_draft = next;
+            self.track_text_draft();
         }
     }
 
@@ -397,7 +469,8 @@ impl SwitchEnvApp {
     pub fn discard_selected_draft(&mut self) {
         if let Some(p) = self.selected_profile().cloned() {
             self.drafts.remove(&p.id);
-            self.text_draft = p.raw_text;
+            self.text_draft = p.raw_text.clone();
+            self.reset_text_history_for(&p.id, &p.raw_text);
             self.text_error = None;
             self.text_status = None;
         }
@@ -407,6 +480,7 @@ impl SwitchEnvApp {
         if let Some(p) = self.selected_profile().cloned() {
             self.path_draft = p.path_entries.clone();
             self.path_text_draft = p.path_entries.join("\n");
+            self.path_text_history.reset(self.path_text_draft.clone());
             self.path_input.clear();
             self.view = WorkspaceView::PathEditor;
             self.worker.send(WorkerCommand::EvaluatePathPreview {
@@ -420,11 +494,15 @@ impl SwitchEnvApp {
             return;
         };
         let status_text = if !self.conflicts.is_empty() {
-            "存在外部冲突".to_string()
+            tr("存在外部冲突", "External conflict detected").to_string()
         } else if let Some(ref a) = self.applied {
-            format!("当前生效：{}", a.profile_name)
+            if is_en() {
+                format!("Active: {}", a.profile_name)
+            } else {
+                format!("当前生效：{}", a.profile_name)
+            }
         } else {
-            "当前未启用方案".to_string()
+            tr("当前未启用方案", "No active profile").to_string()
         };
         let active_id = self.applied.as_ref().map(|a| a.profile_id.as_str());
         let profiles = self
@@ -487,6 +565,9 @@ impl SwitchEnvApp {
                     self.conflicts = snapshot.conflicts;
                     self.pending_recovery = snapshot.pending_recovery;
                     self.history = snapshot.history;
+                    if let Some(lang) = snapshot.settings.language {
+                        set_language(lang);
+                    }
                     self.settings = snapshot.settings;
                     self.read_only_error = snapshot.read_only_error;
                     if let Some(n) = notice {
@@ -498,8 +579,9 @@ impl SwitchEnvApp {
 
                     if let Some(pid) = select_profile_id {
                         self.drafts.remove(&pid);
+                        self.text_histories.remove(&pid);
                         self.select_profile(pid);
-                        self.text_status = Some("方案已保存".to_string());
+                        self.text_status = Some(tr("方案已保存", "Profile saved").to_string());
                     } else if self.selected_profile_id.is_none()
                         || !self
                             .profiles
@@ -513,7 +595,10 @@ impl SwitchEnvApp {
                         }
                     } else if !self.is_selected_dirty() {
                         if let Some(p) = self.selected_profile().cloned() {
-                            self.text_draft = p.raw_text;
+                            if self.text_draft != p.raw_text {
+                                self.text_draft = p.raw_text.clone();
+                                self.reset_text_history_for(&p.id, &p.raw_text);
+                            }
                         }
                     }
 
@@ -601,8 +686,13 @@ impl SwitchEnvApp {
         // Special handling for PATH matching prototype lines 2918-2931
         if key.eq_ignore_ascii_case("PATH") {
             if self.var_form.op == VarOp::Unset {
-                self.var_form.error =
-                    Some("不能移除整个用户 Path。如需清除前置目录，请在 Path 编辑器中移除。".to_string());
+                self.var_form.error = Some(
+                    tr(
+                        "不能移除整个用户 Path。如需清除前置目录，请在 Path 编辑器中移除。",
+                        "Cannot unset the entire user Path. Remove prepend entries in the Path editor instead.",
+                    )
+                    .to_string(),
+                );
                 self.var_form.show_path_link = true;
                 return;
             }
@@ -615,8 +705,13 @@ impl SwitchEnvApp {
                 .map(|s| s.to_string())
                 .collect();
             if entries.is_empty() {
-                self.var_form.error =
-                    Some("请输入至少一个本地目录路径，多个目录以分号 ; 分隔。".to_string());
+                self.var_form.error = Some(
+                    tr(
+                        "请输入至少一个本地目录路径，多个目录以分号 ; 分隔。",
+                        "Enter at least one local directory path, separated by semicolons `;`.",
+                    )
+                    .to_string(),
+                );
                 self.var_form.show_path_link = true;
                 return;
             }
@@ -624,6 +719,7 @@ impl SwitchEnvApp {
             self.var_form = VarFormState::default();
             self.drafts.remove(&profile.id);
             self.text_draft = next_text.clone();
+            self.reset_text_history_for(&profile.id, &next_text);
             self.worker.send(WorkerCommand::SaveProfileContent {
                 profile_id: profile.id,
                 raw_text: next_text,
@@ -641,16 +737,29 @@ impl SwitchEnvApp {
         let action = match self.var_form.op {
             VarOp::Set => {
                 if self.var_form.value.is_empty() || self.var_form.value.contains('\0') {
-                    self.var_form.error = Some("变量值不能为空，且不能包含 NUL 字符。".to_string());
+                    self.var_form.error = Some(
+                        tr(
+                            "变量值不能为空，且不能包含 NUL 字符。",
+                            "Value cannot be empty or contain NUL characters.",
+                        )
+                        .to_string(),
+                    );
                     self.var_form.show_path_link = false;
                     return;
                 }
                 let val_len = self.var_form.value.chars().count();
                 if val_len > crate::core::path::MAX_ENV_VALUE_LEN {
-                    self.var_form.error = Some(format!(
-                        "变量值不能超过 8,191 字符（当前 {} 字符）。",
-                        val_len
-                    ));
+                    self.var_form.error = Some(if is_en() {
+                        format!(
+                            "Value cannot exceed 8,191 characters (currently {}).",
+                            val_len
+                        )
+                    } else {
+                        format!(
+                            "变量值不能超过 8,191 字符（当前 {} 字符）。",
+                            val_len
+                        )
+                    });
                     self.var_form.show_path_link = false;
                     return;
                 }
@@ -670,6 +779,7 @@ impl SwitchEnvApp {
         self.var_form = VarFormState::default();
         self.drafts.remove(&profile.id);
         self.text_draft = new_text.clone();
+        self.reset_text_history_for(&profile.id, &new_text);
         self.worker.send(WorkerCommand::SaveProfileContent {
             profile_id: profile.id,
             raw_text: new_text,
@@ -688,6 +798,7 @@ impl SwitchEnvApp {
         self.var_form = VarFormState::default();
         self.drafts.remove(&profile.id);
         self.text_draft = new_text.clone();
+        self.reset_text_history_for(&profile.id, &new_text);
         self.worker.send(WorkerCommand::SaveProfileContent {
             profile_id: profile.id,
             raw_text: new_text,
@@ -721,13 +832,41 @@ impl SwitchEnvApp {
     pub fn toggle_text_comments(&mut self) {
         let line_count = self.text_draft.lines().count().max(1);
         self.text_draft = toggle_comment_lines(&self.text_draft, 0, line_count - 1);
-        self.track_text_draft();
+        self.record_text_edit(true);
     }
 
     pub fn toggle_path_text_comments(&mut self) {
         let line_count = self.path_text_draft.lines().count().max(1);
         self.path_text_draft = toggle_comment_lines(&self.path_text_draft, 0, line_count - 1);
+        self.record_path_text_edit(true);
+    }
+
+    pub fn record_path_text_edit(&mut self, force_new_step: bool) {
+        self.path_text_history
+            .record(&self.path_text_draft, force_new_step);
         self.sync_path_text_to_list();
+    }
+
+    pub fn can_undo_path_text(&self) -> bool {
+        self.path_text_history.can_undo()
+    }
+
+    pub fn can_redo_path_text(&self) -> bool {
+        self.path_text_history.can_redo()
+    }
+
+    pub fn undo_path_text_draft(&mut self) {
+        if let Some(prev) = self.path_text_history.undo() {
+            self.path_text_draft = prev;
+            self.sync_path_text_to_list();
+        }
+    }
+
+    pub fn redo_path_text_draft(&mut self) {
+        if let Some(next) = self.path_text_history.redo() {
+            self.path_text_draft = next;
+            self.sync_path_text_to_list();
+        }
     }
 
     pub fn sync_path_text_to_list(&mut self) {
@@ -740,7 +879,8 @@ impl SwitchEnvApp {
     pub fn apply_direct_env_save(&mut self) {
         let key = self.direct_env_form.key.trim().to_string();
         if key.is_empty() {
-            self.direct_env_form.error = Some("变量名不能为空。".to_string());
+            self.direct_env_form.error =
+                Some(tr("变量名不能为空。", "Variable name cannot be empty.").to_string());
             return;
         }
         let bytes = key.as_bytes();
@@ -749,12 +889,23 @@ impl SwitchEnvApp {
                 .iter()
                 .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
         if !valid_key {
-            self.direct_env_form.error =
-                Some("变量名只能包含字母、数字和下划线，且不能以数字开头。".to_string());
+            self.direct_env_form.error = Some(
+                tr(
+                    "变量名只能包含字母、数字和下划线，且不能以数字开头。",
+                    "Variable name may only contain letters, digits, and underscores, and cannot start with a digit.",
+                )
+                .to_string(),
+            );
             return;
         }
         if self.direct_env_form.value.contains('\0') {
-            self.direct_env_form.error = Some("变量值不能包含 NUL 字符。".to_string());
+            self.direct_env_form.error = Some(
+                tr(
+                    "变量值不能包含 NUL 字符。",
+                    "Value cannot contain NUL characters.",
+                )
+                .to_string(),
+            );
             return;
         }
         let value = if key.eq_ignore_ascii_case("PATH") && self.direct_env_form.value.contains('\n')
@@ -772,10 +923,17 @@ impl SwitchEnvApp {
 
         let val_len = value.chars().count();
         if val_len > crate::core::path::MAX_ENV_VALUE_LEN {
-            self.direct_env_form.error = Some(format!(
-                "变量值不能超过 8,191 字符（当前 {} 字符）。",
-                val_len
-            ));
+            self.direct_env_form.error = Some(if is_en() {
+                format!(
+                    "Value cannot exceed 8,191 characters (currently {}).",
+                    val_len
+                )
+            } else {
+                format!(
+                    "变量值不能超过 8,191 字符（当前 {} 字符）。",
+                    val_len
+                )
+            });
             return;
         }
 
@@ -901,15 +1059,21 @@ impl SwitchEnvApp {
             format,
         )
         .and_then(|content| {
-            std::fs::write(dest, content).map_err(|e| format!("写入导出文件失败：{}", e))
+            std::fs::write(dest, content).map_err(|e| {
+                if is_en() {
+                    format!("Failed to write export file: {}", e)
+                } else {
+                    format!("写入导出文件失败：{}", e)
+                }
+            })
         }) {
             Ok(()) => {
                 let count = selected_actions.len() + usize::from(!selected_paths.is_empty());
-                self.status_notice = Some(format!(
-                    "已导出 {} 项配置到 {}",
-                    count,
-                    dest.display()
-                ));
+                self.status_notice = Some(if is_en() {
+                    format!("Exported {} item(s) to {}", count, dest.display())
+                } else {
+                    format!("已导出 {} 项配置到 {}", count, dest.display())
+                });
                 self.export_state.error = None;
             }
             Err(e) => {
@@ -922,7 +1086,11 @@ impl SwitchEnvApp {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) => {
-                self.error_banner = Some(format!("读取导入文件失败：{}", e));
+                self.error_banner = Some(if is_en() {
+                    format!("Failed to read import file: {}", e)
+                } else {
+                    format!("读取导入文件失败：{}", e)
+                });
                 return;
             }
         };
@@ -935,11 +1103,11 @@ impl SwitchEnvApp {
                     ImportTargetMode::CreateNew
                 };
                 self.import_state = ImportDialogState {
-                    file_label: fname.unwrap_or("配置文件").to_string(),
+                    file_label: fname.unwrap_or(tr("配置文件", "Config File")).to_string(),
                     target_mode: default_mode,
                     new_profile_name: parsed
                         .suggested_name
-                        .unwrap_or_else(|| "导入方案".to_string()),
+                        .unwrap_or_else(|| tr("导入方案", "Imported Profile").to_string()),
                     items: parsed
                         .actions
                         .into_iter()
@@ -955,7 +1123,11 @@ impl SwitchEnvApp {
                 self.open_import_dialog = true;
             }
             Err(e) => {
-                self.error_banner = Some(format!("解析导入文件失败：{}", e));
+                self.error_banner = Some(if is_en() {
+                    format!("Failed to parse import file: {}", e)
+                } else {
+                    format!("解析导入文件失败：{}", e)
+                });
             }
         }
     }
@@ -974,14 +1146,22 @@ impl SwitchEnvApp {
             Vec::new()
         };
         if selected_actions.is_empty() && selected_paths.is_empty() {
-            self.import_state.error = Some("请至少勾选一项要导入的变量或 Path。".to_string());
+            self.import_state.error = Some(
+                tr(
+                    "请至少勾选一项要导入的变量或 Path。",
+                    "Select at least one variable or Path entry to import.",
+                )
+                .to_string(),
+            );
             return false;
         }
 
         match self.import_state.target_mode {
             ImportTargetMode::MergeCurrent => {
                 let Some(profile) = self.selected_profile().cloned() else {
-                    self.import_state.error = Some("当前未选中目标方案。".to_string());
+                    self.import_state.error = Some(
+                        tr("当前未选中目标方案。", "No target profile selected.").to_string(),
+                    );
                     return false;
                 };
                 let mut next_text = profile.raw_text.clone();
@@ -999,6 +1179,7 @@ impl SwitchEnvApp {
                 }
                 self.drafts.remove(&profile.id);
                 self.text_draft = next_text.clone();
+                self.reset_text_history_for(&profile.id, &next_text);
                 self.worker.send(WorkerCommand::SaveProfileContent {
                     profile_id: profile.id,
                     raw_text: next_text,
@@ -1009,7 +1190,9 @@ impl SwitchEnvApp {
             ImportTargetMode::CreateNew => {
                 let name = self.import_state.new_profile_name.trim().to_string();
                 if name.is_empty() {
-                    self.import_state.error = Some("请输入新方案名称。".to_string());
+                    self.import_state.error = Some(
+                        tr("请输入新方案名称。", "Enter a name for the new profile.").to_string(),
+                    );
                     return false;
                 }
                 if self
@@ -1017,16 +1200,27 @@ impl SwitchEnvApp {
                     .iter()
                     .any(|p| p.name.eq_ignore_ascii_case(&name))
                 {
-                    self.import_state.error = Some("方案名称已存在，请修改名称。".to_string());
+                    self.import_state.error = Some(
+                        tr(
+                            "方案名称已存在，请修改名称。",
+                            "A profile with this name already exists.",
+                        )
+                        .to_string(),
+                    );
                     return false;
                 }
                 let mut raw_text = serialize_actions(&selected_actions);
                 if !selected_paths.is_empty() {
                     raw_text = sync_path_into_text(&raw_text, &selected_paths);
                 }
+                let note = if is_en() {
+                    format!("Imported from {}", self.import_state.file_label)
+                } else {
+                    format!("从 {} 导入", self.import_state.file_label)
+                };
                 self.worker.send(WorkerCommand::CreateProfileWithContent {
                     name,
-                    note: format!("从 {} 导入", self.import_state.file_label),
+                    note,
                     raw_text,
                     path_entries: selected_paths,
                 });
@@ -1050,6 +1244,7 @@ impl SwitchEnvApp {
             let next_text = sync_path_into_text(&profile.raw_text, &self.path_draft);
             self.drafts.remove(&profile.id);
             self.text_draft = next_text.clone();
+            self.reset_text_history_for(&profile.id, &next_text);
             self.worker.send(WorkerCommand::SaveProfileContent {
                 profile_id: profile.id,
                 raw_text: next_text,
@@ -1090,6 +1285,34 @@ impl App for SwitchEnvApp {
             };
             ui.set_appearance(ap);
             self.applied_appearance = Some(self.settings.appearance);
+        }
+
+        // Undo / Redo shortcuts in Profile Text mode & Path Text mode
+        if !self.new_profile_open && self.renaming_profile_id.is_none() {
+            let undo_pressed = ui.shortcut_pressed(Shortcut::command('z'));
+            let redo_pressed = ui.shortcut_pressed(Shortcut::command('y'))
+                || ui.shortcut_pressed(Shortcut::command('z').shift());
+            if undo_pressed {
+                if self.view == WorkspaceView::ProfileEditor
+                    && self.editor_mode == EditorMode::Text
+                {
+                    self.undo_text_draft();
+                } else if self.view == WorkspaceView::PathEditor
+                    && self.path_mode == PathEditMode::Text
+                {
+                    self.undo_path_text_draft();
+                }
+            } else if redo_pressed {
+                if self.view == WorkspaceView::ProfileEditor
+                    && self.editor_mode == EditorMode::Text
+                {
+                    self.redo_text_draft();
+                } else if self.view == WorkspaceView::PathEditor
+                    && self.path_mode == PathEditMode::Text
+                {
+                    self.redo_path_text_draft();
+                }
+            }
         }
 
         // Ctrl+/ shortcut in Profile Text mode & Path Text mode
@@ -1193,18 +1416,29 @@ impl App for SwitchEnvApp {
                                 .as_ref()
                                 .map(|a| a.profile_name.as_str())
                                 .unwrap_or("");
-                            ui.text(format!("存在外部冲突 · {}", name))
-                                .text_color(theme.danger);
+                            let txt = if is_en() {
+                                format!("External conflict · {}", name)
+                            } else {
+                                format!("存在外部冲突 · {}", name)
+                            };
+                            ui.text(txt).text_color(theme.danger);
                         } else if let Some(ref applied) = self.applied {
-                            ui.text(format!("当前生效 · {}", applied.profile_name))
-                                .text_color(theme.success);
+                            let txt = if is_en() {
+                                format!("Active · {}", applied.profile_name)
+                            } else {
+                                format!("当前生效 · {}", applied.profile_name)
+                            };
+                            ui.text(txt).text_color(theme.success);
                         } else {
-                            ui.text("当前未启用方案").muted();
+                            ui.text(tr("当前未启用方案", "No active profile")).muted();
                         }
                     }
 
                     let history_active = self.view == WorkspaceView::History;
-                    let hist_btn = ui.button("历史与备份").icon(IconName::History).small();
+                    let hist_btn = ui
+                        .button(tr("历史与备份", "History & Backups"))
+                        .icon(IconName::History)
+                        .small();
                     let hist_btn = if narrow {
                         hist_btn.icon_only()
                     } else {
@@ -1221,7 +1455,7 @@ impl App for SwitchEnvApp {
                     }
 
                     if ui
-                        .button("设置")
+                        .button(tr("设置", "Settings"))
                         .icon(IconName::Gear)
                         .icon_only()
                         .small()
@@ -1256,14 +1490,24 @@ impl App for SwitchEnvApp {
                                 // Global banners
                                 if let Some(ref ro) = self.read_only_error {
                                     ui.alert(ro)
-                                        .title("数据库处于只读保护状态")
+                                        .title(tr(
+                                            "数据库处于只读保护状态",
+                                            "Database in Read-Only Protection Mode",
+                                        ))
                                         .danger();
                                 }
                                 if let Some(ref warn) = self.tray_init_warning {
-                                    ui.alert(warn).title("托盘初始化提示").warning();
+                                    ui.alert(warn)
+                                        .title(tr("托盘初始化提示", "System Tray Notice"))
+                                        .warning();
                                 }
                                 if let Some(ref bwarn) = self.broadcast_warning {
-                                    ui.alert(bwarn).title("系统刷新通知提示").warning();
+                                    ui.alert(bwarn)
+                                        .title(tr(
+                                            "系统刷新通知提示",
+                                            "Environment Broadcast Notice",
+                                        ))
+                                        .warning();
                                 }
                                 if let Some(ref err) = self.error_banner {
                                     ui.alert(err).danger();
@@ -1279,9 +1523,17 @@ impl App for SwitchEnvApp {
                                         .border(1, theme.danger)
                                         .items_center()
                                         .children(|ui| {
-                                            ui.text("检测到受管变量被外部修改，切换前需先处理冲突。");
+                                            ui.text(tr(
+                                                "检测到受管变量被外部修改，切换前需先处理冲突。",
+                                                "Managed variables were modified externally. Resolve conflicts before switching.",
+                                            ));
                                             ui.spacer();
-                                            if ui.button("处理冲突").danger().small().clicked() {
+                                            if ui
+                                                .button(tr("处理冲突", "Resolve"))
+                                                .danger()
+                                                .small()
+                                                .clicked()
+                                            {
                                                 self.view = WorkspaceView::ConflictResolution;
                                             }
                                         });
@@ -1315,7 +1567,14 @@ impl App for SwitchEnvApp {
                 .center()
                 .children(|ui| {
                     let (dot_color, live_text) = if !self.conflicts.is_empty() {
-                        (theme.danger, "检测到外部修改 · 切换已暂停".to_string())
+                        (
+                            theme.danger,
+                            tr(
+                                "检测到外部修改 · 切换已暂停",
+                                "External change detected · Switching paused",
+                            )
+                            .to_string(),
+                        )
                     } else if let Some(ref applied) = self.applied {
                         let msg = if let Some(ref notice) = self.status_notice {
                             notice.clone()
@@ -1326,7 +1585,16 @@ impl App for SwitchEnvApp {
                                 .filter(|k| k.as_str() != "PATH")
                                 .count();
                             let has_path = applied.managed_keys.contains_key("PATH");
-                            if has_path {
+                            if is_en() {
+                                if has_path {
+                                    format!(
+                                        "{} active · {} var(s) · Path prepend applied",
+                                        applied.profile_name, var_count
+                                    )
+                                } else {
+                                    format!("{} active · {} var(s)", applied.profile_name, var_count)
+                                }
+                            } else if has_path {
                                 format!("{}已启用 · {} 项 · Path 前置已应用", applied.profile_name, var_count)
                             } else {
                                 format!("{}已启用 · {} 项", applied.profile_name, var_count)
@@ -1337,7 +1605,7 @@ impl App for SwitchEnvApp {
                         let msg = self
                             .status_notice
                             .clone()
-                            .unwrap_or_else(|| "当前未启用方案".to_string());
+                            .unwrap_or_else(|| tr("当前未启用方案", "No active profile").to_string());
                         (theme.muted_foreground, msg)
                     };
 
@@ -1345,7 +1613,7 @@ impl App for SwitchEnvApp {
                     ui.text(live_text).muted().selectable();
                     ui.spacer();
                     if ui
-                        .button("验证终端")
+                        .button(tr("验证终端", "Verify Terminal"))
                         .icon(IconName::Terminal)
                         .small()
                         .ghost()
@@ -1400,11 +1668,11 @@ impl SwitchEnvApp {
             .gap(8)
             .bg(rail_bg)
             .children(|ui| {
-                // 1. "系统Env" nav link with Layers icon
+                // 1. "System Env" nav link with Monitor icon
                 let env_selected = self.view == WorkspaceView::CurrentEnv;
                 let mut env_tab_val = if env_selected { 1u8 } else { 0u8 };
                 if ui
-                    .sidebar_item(&mut env_tab_val, 1u8, "系统Env")
+                    .sidebar_item(&mut env_tab_val, 1u8, tr("系统Env", "System Env"))
                     .icon(IconName::Monitor)
                     .clicked()
                 {
@@ -1412,12 +1680,12 @@ impl SwitchEnvApp {
                     self.worker.send(WorkerCommand::LoadCurrentEnv);
                 }
 
-                // 2. "环境方案" heading + "+" button
+                // 2. "Profiles" heading + "+" button
                 ui.row().w_fill().center().children(|ui| {
-                    ui.sidebar_label("环境方案");
+                    ui.sidebar_label(tr("环境方案", "Profiles"));
                     ui.spacer();
                     if ui
-                        .button("新建方案")
+                        .button(tr("新建方案", "New Profile"))
                         .icon(IconName::Plus)
                         .icon_only()
                         .small()
@@ -1439,39 +1707,50 @@ impl SwitchEnvApp {
                         .border(1, border_col)
                         .bg(theme.background)
                         .children(|ui| {
-                            ui.text("方案名称").muted();
+                            ui.text(tr("方案名称", "Profile Name")).muted();
                             let name_input = ui
                                 .text_input(&mut self.new_profile_name)
-                                .placeholder("例如：预发环境")
+                                .placeholder(tr("例如：预发环境", "e.g., Staging"))
                                 .w_fill()
                                 .small();
                             let submitted = name_input.submitted();
-                            ui.text("备注（可选）").muted();
+                            ui.text(tr("备注（可选）", "Note (optional)")).muted();
                             ui.text_input(&mut self.new_profile_note)
-                                .placeholder("用途说明")
+                                .placeholder(tr("用途说明", "Description"))
                                 .w_fill()
                                 .small();
                             if let Some(ref err) = self.new_profile_error {
                                 ui.text(err).text_color(theme.danger);
                             }
                             ui.row().w_fill().gap(6).children(|ui| {
-                                if ui.button("取消").small().ghost().clicked() {
+                                if ui.button(tr("取消", "Cancel")).small().ghost().clicked() {
                                     self.new_profile_open = false;
                                     self.new_profile_name.clear();
                                     self.new_profile_note.clear();
                                     self.new_profile_error = None;
                                 }
                                 ui.spacer();
-                                if ui.button("创建").small().primary().clicked() || submitted {
+                                if ui.button(tr("创建", "Create")).small().primary().clicked()
+                                    || submitted
+                                {
                                     let name = self.new_profile_name.trim().to_string();
                                     let dup = self
                                         .profiles
                                         .iter()
                                         .any(|p| p.name.eq_ignore_ascii_case(&name));
                                     if name.is_empty() {
-                                        self.new_profile_error = Some("请输入方案名称。".to_string());
+                                        self.new_profile_error = Some(
+                                            tr("请输入方案名称。", "Please enter a profile name.")
+                                                .to_string(),
+                                        );
                                     } else if dup {
-                                        self.new_profile_error = Some("方案名称已存在。".to_string());
+                                        self.new_profile_error = Some(
+                                            tr(
+                                                "方案名称已存在。",
+                                                "A profile with this name already exists.",
+                                            )
+                                            .to_string(),
+                                        );
                                     } else {
                                         let note = self.new_profile_note.trim().to_string();
                                         self.new_profile_open = false;
@@ -1554,11 +1833,21 @@ impl SwitchEnvApp {
                                                         && p.name.eq_ignore_ascii_case(&next)
                                                 });
                                                 if next.is_empty() {
-                                                    self.sidebar_error =
-                                                        Some("方案名称不能为空。".to_string());
+                                                    self.sidebar_error = Some(
+                                                        tr(
+                                                            "方案名称不能为空。",
+                                                            "Profile name cannot be empty.",
+                                                        )
+                                                        .to_string(),
+                                                    );
                                                 } else if dup {
-                                                    self.sidebar_error =
-                                                        Some("方案名称已存在。".to_string());
+                                                    self.sidebar_error = Some(
+                                                        tr(
+                                                            "方案名称已存在。",
+                                                            "A profile with this name already exists.",
+                                                        )
+                                                        .to_string(),
+                                                    );
                                                 } else {
                                                     self.sidebar_error = None;
                                                     self.renaming_profile_id = None;
@@ -1588,14 +1877,14 @@ impl SwitchEnvApp {
                                             let menu_choice =
                                                 ui.context_menu(&btn_resp).children(|ui| {
                                                     if ui
-                                                        .menu_item("重命名")
+                                                        .menu_item(tr("重命名", "Rename"))
                                                         .icon(IconName::Edit)
                                                         .clicked()
                                                     {
                                                         return Some(0u8);
                                                     }
                                                     if ui
-                                                        .menu_item("复制方案")
+                                                        .menu_item(tr("复制方案", "Duplicate"))
                                                         .icon(IconName::Copy)
                                                         .clicked()
                                                     {
@@ -1603,7 +1892,7 @@ impl SwitchEnvApp {
                                                     }
                                                     ui.separator();
                                                     if ui
-                                                        .menu_item("删除")
+                                                        .menu_item(tr("删除", "Delete"))
                                                         .icon(IconName::Trash)
                                                         .danger()
                                                         .disabled(!can_delete)
@@ -1676,10 +1965,10 @@ impl SwitchEnvApp {
                     });
                 });
 
-                // 4. Bottom-pinned "注意事项" & "关于" buttons
+                // 4. Bottom-pinned "Notes" & "About" buttons
                 ui.row().w_fill().gap(4).children(|ui| {
                     if ui
-                        .button("注意事项")
+                        .button(tr("注意事项", "Notes"))
                         .icon(IconName::Info)
                         .small()
                         .ghost()
@@ -1689,7 +1978,7 @@ impl SwitchEnvApp {
                         self.open_notes_dialog = true;
                     }
                     if ui
-                        .button("关于")
+                        .button(tr("关于", "About"))
                         .icon(IconName::Help)
                         .small()
                         .ghost()

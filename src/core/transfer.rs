@@ -1,5 +1,6 @@
 use crate::core::model::VarAction;
 use crate::core::parser::{format_action_line, parse_profile_text_with_path, validate_var_key};
+use crate::i18n::{is_en, tr};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -43,7 +44,11 @@ pub fn serialize_export(
     match format {
         ExportFormat::Env => {
             let mut lines = Vec::new();
-            lines.push(format!("# SwitchEnv 导出配置（{}）", profile_name));
+            lines.push(if is_en() {
+                format!("# SwitchEnv Export ({})", profile_name)
+            } else {
+                format!("# SwitchEnv 导出配置（{}）", profile_name)
+            });
             for act in actions {
                 lines.push(format_action_line(act));
             }
@@ -84,7 +89,7 @@ pub fn serialize_export(
 pub fn parse_import_content(content: &str, file_name_hint: Option<&str>) -> Result<ParsedImport, String> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Err("导入文件为空".to_string());
+        return Err(tr("导入文件为空", "Import file is empty").to_string());
     }
 
     let is_json = trimmed.starts_with('{')
@@ -153,7 +158,7 @@ pub fn parse_import_content(content: &str, file_name_hint: Option<&str>) -> Resu
             });
         }
 
-        return Err("无法解析 JSON 文件格式".to_string());
+        return Err(tr("无法解析 JSON 文件格式", "Unable to parse JSON format").to_string());
     }
 
     // `.env` text format

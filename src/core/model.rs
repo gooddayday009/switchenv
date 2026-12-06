@@ -1,3 +1,4 @@
+use crate::i18n::{is_en, tr, Language};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,8 +14,8 @@ pub enum EnvScope {
 impl EnvScope {
     pub fn label(self) -> &'static str {
         match self {
-            EnvScope::User => "用户级",
-            EnvScope::System => "系统级",
+            EnvScope::User => tr("用户级", "User"),
+            EnvScope::System => tr("系统级", "System"),
         }
     }
 }
@@ -64,7 +65,7 @@ impl RegType {
         match self {
             RegType::Sz => "REG_SZ",
             RegType::ExpandSz => "REG_EXPAND_SZ",
-            RegType::Other(_) => "其他类型",
+            RegType::Other(_) => tr("其他类型", "Other Type"),
         }
     }
 }
@@ -107,9 +108,15 @@ impl RegistryValue {
 
     pub fn display_value(&self) -> String {
         match self.decode_string() {
-            Some(s) if s.is_empty() => "(空字符串)".to_string(),
+            Some(s) if s.is_empty() => tr("(空字符串)", "(empty string)").to_string(),
             Some(s) => s,
-            None => format!("<非文本类型: {:?}>", self.reg_type),
+            None => {
+                if is_en() {
+                    format!("<Non-text type: {:?}>", self.reg_type)
+                } else {
+                    format!("<非文本类型: {:?}>", self.reg_type)
+                }
+            }
         }
     }
 }
@@ -146,7 +153,7 @@ pub enum BaselineValue {
 impl BaselineValue {
     pub fn display(&self) -> String {
         match self {
-            BaselineValue::Missing => "(未设置)".to_string(),
+            BaselineValue::Missing => tr("(未设置)", "(unset)").to_string(),
             BaselineValue::Present(v) => v.display_value(),
         }
     }
@@ -272,15 +279,17 @@ pub enum HistoryActionKind {
 impl HistoryActionKind {
     pub fn label(self) -> &'static str {
         match self {
-            HistoryActionKind::ProfileEdit => "修改方案",
-            HistoryActionKind::ProfileRestore => "恢复方案内容",
-            HistoryActionKind::Apply => "应用方案",
-            HistoryActionKind::Deactivate => "停用方案",
-            HistoryActionKind::ConflictResolve => "冲突停用并保留外部改动",
-            HistoryActionKind::ManualBackup => "手动备份",
-            HistoryActionKind::EnvRestore => "恢复环境备份",
-            HistoryActionKind::CrashRecovery => "异常中断恢复",
-            HistoryActionKind::DirectEdit => "直接修改变量",
+            HistoryActionKind::ProfileEdit => tr("修改方案", "Edit Profile"),
+            HistoryActionKind::ProfileRestore => tr("恢复方案内容", "Restore Profile"),
+            HistoryActionKind::Apply => tr("应用方案", "Apply Profile"),
+            HistoryActionKind::Deactivate => tr("停用方案", "Deactivate Profile"),
+            HistoryActionKind::ConflictResolve => {
+                tr("冲突停用并保留外部改动", "Resolve Conflict (Keep External)")
+            }
+            HistoryActionKind::ManualBackup => tr("手动备份", "Manual Backup"),
+            HistoryActionKind::EnvRestore => tr("恢复环境备份", "Restore Env Backup"),
+            HistoryActionKind::CrashRecovery => tr("异常中断恢复", "Crash Recovery"),
+            HistoryActionKind::DirectEdit => tr("直接修改变量", "Direct Env Edit"),
         }
     }
 }
@@ -353,11 +362,19 @@ pub struct AppSettings {
     pub appearance: AppearanceSetting,
     pub close_behavior: CloseBehavior,
     #[serde(default)]
+    pub language: Option<Language>,
+    #[serde(default)]
     pub run_as_admin: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
     #[serde(default)]
     pub cli_enabled: bool,
+}
+
+impl AppSettings {
+    pub fn resolved_language(&self) -> Language {
+        self.language.unwrap_or_else(crate::i18n::current_language)
+    }
 }
 
 /// Live status of the environment switcher.
@@ -403,12 +420,12 @@ pub enum DiffCategory {
 impl DiffCategory {
     pub fn label(self) -> &'static str {
         match self {
-            DiffCategory::Add => "新增用户变量",
-            DiffCategory::Update => "更新用户变量",
-            DiffCategory::Remove => "移除用户变量",
-            DiffCategory::Restore => "退出接管并恢复原值",
-            DiffCategory::PathUpdate => "更新用户 Path",
-            DiffCategory::PathRestore => "恢复原有用户 Path",
+            DiffCategory::Add => tr("新增用户变量", "Add User Variable"),
+            DiffCategory::Update => tr("更新用户变量", "Update User Variable"),
+            DiffCategory::Remove => tr("移除用户变量", "Remove User Variable"),
+            DiffCategory::Restore => tr("退出接管并恢复原值", "Restore Original Value"),
+            DiffCategory::PathUpdate => tr("更新用户 Path", "Update User Path"),
+            DiffCategory::PathRestore => tr("恢复原有用户 Path", "Restore Original User Path"),
         }
     }
 }

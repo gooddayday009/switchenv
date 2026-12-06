@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use switchenv::cli::{exit_code, help_text, run_cli_with_deps, VERSION};
+use switchenv::i18n::{detect_system_language, is_en, set_language};
 use switchenv::platform::windows::{DpapiCrypto, WindowsEnvStore, WindowsPathInspector};
 use switchenv::storage::pqc::PqcEnvelopeCrypto;
 use switchenv::storage::Storage;
@@ -19,6 +20,8 @@ fn configure_utf8_console() {
 fn main() -> ExitCode {
     #[cfg(windows)]
     configure_utf8_console();
+
+    set_language(detect_system_language());
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -42,14 +45,22 @@ fn main() -> ExitCode {
     let db_path = match Storage::default_db_path() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("错误：无法定位本地数据目录（{}）", e);
+            if is_en() {
+                eprintln!("Error: failed to locate local data directory ({})", e);
+            } else {
+                eprintln!("错误：无法定位本地数据目录（{}）", e);
+            }
             return ExitCode::from(exit_code::ERROR as u8);
         }
     };
     let key_path = match PqcEnvelopeCrypto::default_key_path() {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("错误：无法定位后量子密钥目录（{}）", e);
+            if is_en() {
+                eprintln!("Error: failed to locate PQC key directory ({})", e);
+            } else {
+                eprintln!("错误：无法定位后量子密钥目录（{}）", e);
+            }
             return ExitCode::from(exit_code::ERROR as u8);
         }
     };
@@ -58,14 +69,22 @@ fn main() -> ExitCode {
     let pqc_crypto = match PqcEnvelopeCrypto::load_or_create(&key_path, dpapi) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            eprintln!("错误：无法初始化后量子加密主密钥（{}）", e);
+            if is_en() {
+                eprintln!("Error: failed to initialize PQC master key ({})", e);
+            } else {
+                eprintln!("错误：无法初始化后量子加密主密钥（{}）", e);
+            }
             return ExitCode::from(exit_code::ERROR as u8);
         }
     };
     let storage = match Storage::open_path(&db_path, pqc_crypto) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("错误：无法打开本地数据库（{}）", e);
+            if is_en() {
+                eprintln!("Error: failed to open local database ({})", e);
+            } else {
+                eprintln!("错误：无法打开本地数据库（{}）", e);
+            }
             return ExitCode::from(exit_code::ERROR as u8);
         }
     };

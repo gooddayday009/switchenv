@@ -10,6 +10,7 @@ use crate::core::model::{
     Profile, RegType, RegistryValue,
 };
 use crate::core::path::{evaluate_path_preview, PathInspector, PathPreview, MAX_ENV_VALUE_LEN};
+use crate::i18n::{detect_system_language, is_en, set_language, tr};
 use crate::platform::windows::{
     is_process_elevated, launch_verification_powershell, set_launch_at_startup,
 };
@@ -290,7 +291,7 @@ fn build_env_views(env: &dyn EnvStore) -> EnvViewsSnapshot {
         .map(|v| EnvDisplayRow {
             key: v.name.clone(),
             value: v.decode_string().unwrap_or_else(|| v.display_value()),
-            source: format!("系统级 ({})", v.reg_type.label()),
+            source: format!("{} ({})", tr("系统级", "System"), v.reg_type.label()),
             reg_type: Some(v.reg_type),
         })
         .collect();
@@ -300,7 +301,7 @@ fn build_env_views(env: &dyn EnvStore) -> EnvViewsSnapshot {
         .map(|v| EnvDisplayRow {
             key: v.name.clone(),
             value: v.decode_string().unwrap_or_else(|| v.display_value()),
-            source: format!("用户级 ({})", v.reg_type.label()),
+            source: format!("{} ({})", tr("用户级", "User"), v.reg_type.label()),
             reg_type: Some(v.reg_type),
         })
         .collect();
@@ -313,20 +314,20 @@ fn build_env_views(env: &dyn EnvStore) -> EnvViewsSnapshot {
             let in_usr = usr_norm.contains(&norm);
             let source = if norm == "PATH" {
                 if in_sys && in_usr {
-                    "合并（系统级 + 用户级）".to_string()
+                    tr("合并（系统级 + 用户级）", "Merged (System + User)").to_string()
                 } else if in_sys {
-                    "系统级".to_string()
+                    tr("系统级", "System").to_string()
                 } else {
-                    "用户级".to_string()
+                    tr("用户级", "User").to_string()
                 }
             } else if in_usr && in_sys {
-                "用户级（覆盖系统级）".to_string()
+                tr("用户级（覆盖系统级）", "User (overrides System)").to_string()
             } else if in_usr {
-                "用户级".to_string()
+                tr("用户级", "User").to_string()
             } else if in_sys {
-                "系统级".to_string()
+                tr("系统级", "System").to_string()
             } else {
-                "系统派生".to_string()
+                tr("系统派生", "OS Derived").to_string()
             };
             EnvDisplayRow {
                 key: k,
@@ -348,10 +349,18 @@ fn build_env_views(env: &dyn EnvStore) -> EnvViewsSnapshot {
 fn broadcast_warning(res: &BroadcastResult) -> Option<String> {
     match res {
         BroadcastResult::Sent => None,
-        BroadcastResult::TimedOut => {
-            Some("已写入注册表，但系统刷新通知超时（新打开的验证终端仍可读取最新环境）".to_string())
-        }
-        BroadcastResult::Failed(e) => Some(format!("已写入注册表，但刷新广播失败：{}", e)),
+        BroadcastResult::TimedOut => Some(
+            tr(
+                "已写入注册表，但系统刷新通知超时（新打开的验证终端仍可读取最新环境）",
+                "Written to registry, but WM_SETTINGCHANGE broadcast timed out (new terminals will still read the updated environment)",
+            )
+            .to_string(),
+        ),
+        BroadcastResult::Failed(e) => Some(if is_en() {
+            format!("Written to registry, but refresh broadcast failed: {}", e)
+        } else {
+            format!("已写入注册表，但刷新广播失败：{}", e)
+        }),
     }
 }
 
@@ -364,19 +373,39 @@ fn handle_command(
 ) {
     match cmd {
         WorkerCommand::Initialize => {
+            if let Ok(mut settings) = storage.load_settings() {
+                let lang = match settings.language {
+                    Some(saved) => saved,
+                    None => {
+                        let detected = detect_system_language();
+                        settings.language = Some(detected);
+                        let _ = storage.save_settings(&settings);
+                        detected
+                    }
+                };
+                set_language(lang);
+            }
             let _ = storage.seed_default_profiles_if_empty();
             let mut notice = None;
             let mut bwarn = None;
             if let Ok(Some(pending)) = storage.load_pending_recovery() {
                 match recover_pending(&pending, env, storage) {
                     Ok(rec) => {
-                        notice = Some(format!("启动恢复：{}", rec.message));
+                        notice = Some(if is_en() {
+                            format!("Startup recovery: {}", rec.message)
+                        } else {
+                            format!("启动恢复：{}", rec.message)
+                        });
                         if let Some(ref b) = rec.broadcast {
                             bwarn = broadcast_warning(b);
                         }
                     }
                     Err(e) => {
-                        notice = Some(format!("启动恢复失败：{}", e));
+                        notice = Some(if is_en() {
+                            format!("Startup recovery failed: {}", e)
+                        } else {
+                            format!("启动恢复失败：{}", e)
+                        });
                     }
                 }
             }
@@ -401,9 +430,14 @@ fn handle_command(
             match storage.create_profile(&name, &note, "", Vec::new()) {
                 Ok(p) => {
                     let snapshot = build_snapshot(storage, env);
+                    let notice = if is_en() {
+                        format!("Created profile \"{}\"", p.name)
+                    } else {
+                        format!("已创建方案「{}」", p.name)
+                    };
                     send(WorkerEvent::StateUpdated {
                         snapshot,
-                        notice: Some(format!("已创建方案「{}」", p.name)),
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: Some(p.id),
                     });
@@ -422,9 +456,14 @@ fn handle_command(
         } => match storage.create_profile(&name, &note, &raw_text, path_entries) {
             Ok(p) => {
                 let snapshot = build_snapshot(storage, env);
+                let notice = if is_en() {
+                    format!("Imported as new profile \"{}\"", p.name)
+                } else {
+                    format!("已导入为新方案「{}」", p.name)
+                };
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some(format!("已导入为新方案「{}」", p.name)),
+                    notice: Some(notice),
                     broadcast_warning: None,
                     select_profile_id: Some(p.id),
                 });
@@ -466,15 +505,23 @@ fn handle_command(
                         })
                         .collect();
                     let msg = if let Some(first) = blocked.first() {
-                        format!(
-                            "Path 保存校验未通过（共 {} 项阻止）：{}",
-                            blocked.len(),
-                            first
-                        )
+                        if is_en() {
+                            format!(
+                                "Path validation failed ({} blocked): {}",
+                                blocked.len(),
+                                first
+                            )
+                        } else {
+                            format!(
+                                "Path 保存校验未通过（共 {} 项阻止）：{}",
+                                blocked.len(),
+                                first
+                            )
+                        }
                     } else {
-                        preview
-                            .length_error
-                            .unwrap_or_else(|| "Path 保存校验未通过".to_string())
+                        preview.length_error.unwrap_or_else(|| {
+                            tr("Path 保存校验未通过", "Path validation failed").to_string()
+                        })
                     };
                     send(WorkerEvent::Error {
                         message: msg,
@@ -493,9 +540,14 @@ fn handle_command(
             ) {
                 Ok(p) => {
                     let snapshot = build_snapshot(storage, env);
+                    let notice = if is_en() {
+                        format!("Profile saved ({} v{})", p.name, p.revision)
+                    } else {
+                        format!("方案已保存（{} v{}）", p.name, p.revision)
+                    };
                     send(WorkerEvent::StateUpdated {
                         snapshot,
-                        notice: Some(format!("方案已保存（{} v{}）", p.name, p.revision)),
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: Some(p.id),
                     });
@@ -513,9 +565,14 @@ fn handle_command(
         } => match storage.rename_profile(&profile_id, &name, note.as_deref()) {
             Ok(()) => {
                 let snapshot = build_snapshot(storage, env);
+                let notice = if is_en() {
+                    format!("Renamed to \"{}\"", name)
+                } else {
+                    format!("已重命名为「{}」", name)
+                };
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some(format!("已重命名为「{}」", name)),
+                    notice: Some(notice),
                     broadcast_warning: None,
                     select_profile_id: Some(profile_id),
                 });
@@ -529,9 +586,14 @@ fn handle_command(
             match storage.duplicate_profile(&profile_id) {
                 Ok(p) => {
                     let snapshot = build_snapshot(storage, env);
+                    let notice = if is_en() {
+                        format!("Duplicated profile \"{}\"", p.name)
+                    } else {
+                        format!("已复制方案「{}」", p.name)
+                    };
                     send(WorkerEvent::StateUpdated {
                         snapshot,
-                        notice: Some(format!("已复制方案「{}」", p.name)),
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: Some(p.id),
                     });
@@ -547,7 +609,7 @@ fn handle_command(
                 let snapshot = build_snapshot(storage, env);
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some("已删除方案".to_string()),
+                    notice: Some(tr("已删除方案", "Profile deleted").to_string()),
                     broadcast_warning: None,
                     select_profile_id: None,
                 });
@@ -566,7 +628,7 @@ fn handle_command(
                 Ok(Some(p)) => p,
                 Ok(None) => {
                     send(WorkerEvent::Error {
-                        message: "找不到指定方案".to_string(),
+                        message: tr("找不到指定方案", "Profile not found").to_string(),
                         open_window: from_tray,
                     });
                     return;
@@ -589,13 +651,27 @@ fn handle_command(
                     });
                 }
                 Ok(PlanResult::Ready(plan)) => {
-                    let summary = format!("应用方案「{}」（v{}）", profile.name, profile.revision);
+                    let summary = if is_en() {
+                        format!("Apply profile \"{}\" (v{})", profile.name, profile.revision)
+                    } else {
+                        format!("应用方案「{}」（v{}）", profile.name, profile.revision)
+                    };
                     if allow_quick_switch && can_quick_switch(&plan, saved_conf.as_ref()) {
-                        match execute_plan(&plan, HistoryActionKind::Apply, summary, env, storage) {
+                        match execute_plan(
+                            &plan,
+                            HistoryActionKind::Apply,
+                            summary.clone(),
+                            env,
+                            storage,
+                        ) {
                             Ok(outcome) => {
                                 let snapshot = build_snapshot(storage, env);
                                 let notice = outcome.error_message.unwrap_or_else(|| {
-                                    format!("已切换至「{}」", profile.name)
+                                    if is_en() {
+                                        format!("Switched to \"{}\"", profile.name)
+                                    } else {
+                                        format!("已切换至「{}」", profile.name)
+                                    }
                                 });
                                 send(WorkerEvent::StateUpdated {
                                     snapshot,
@@ -605,14 +681,10 @@ fn handle_command(
                                 });
                             }
                             Err(EngineError::StalePreview) => {
-                                // Re-open diff review on stale preview
                                 send(WorkerEvent::PlanReady {
                                     plan: Box::new(plan),
                                     kind: HistoryActionKind::Apply,
-                                    summary: format!(
-                                        "应用方案「{}」（v{}）",
-                                        profile.name, profile.revision
-                                    ),
+                                    summary,
                                     open_window: from_tray,
                                 });
                             }
@@ -651,7 +723,11 @@ fn handle_command(
                     });
                 }
                 Ok(PlanResult::Ready(plan)) => {
-                    let summary = format!("停用方案「{}」并恢复原值", current.profile_name);
+                    let summary = if is_en() {
+                        format!("Deactivate \"{}\" & restore originals", current.profile_name)
+                    } else {
+                        format!("停用方案「{}」并恢复原值", current.profile_name)
+                    };
                     if allow_quick_switch {
                         match execute_plan(
                             &plan,
@@ -663,7 +739,17 @@ fn handle_command(
                             Ok(outcome) => {
                                 let snapshot = build_snapshot(storage, env);
                                 let notice = outcome.error_message.unwrap_or_else(|| {
-                                    format!("已停用「{}」并恢复原有用户环境变量", current.profile_name)
+                                    if is_en() {
+                                        format!(
+                                            "Deactivated \"{}\" and restored original user variables",
+                                            current.profile_name
+                                        )
+                                    } else {
+                                        format!(
+                                            "已停用「{}」并恢复原有用户环境变量",
+                                            current.profile_name
+                                        )
+                                    }
                                 });
                                 send(WorkerEvent::StateUpdated {
                                     snapshot,
@@ -701,7 +787,13 @@ fn handle_command(
                 let snapshot = build_snapshot(storage, env);
                 let notice = outcome.error_message.unwrap_or_else(|| {
                     if let Some(ref a) = outcome.applied {
-                        format!("{} 已生效", a.profile_name)
+                        if is_en() {
+                            format!("{} is now active", a.profile_name)
+                        } else {
+                            format!("{} 已生效", a.profile_name)
+                        }
+                    } else if is_en() {
+                        format!("Completed: {}", summary)
                     } else {
                         format!("已完成：{}", summary)
                     }
@@ -715,7 +807,11 @@ fn handle_command(
             }
             Err(EngineError::StalePreview) => {
                 send(WorkerEvent::Error {
-                    message: "环境在预览后被外部改动，请重新点击预览以核对最新差异".to_string(),
+                    message: tr(
+                        "环境在预览后被外部改动，请重新点击预览以核对最新差异",
+                        "Environment changed externally after preview. Please preview again to review the latest diff.",
+                    )
+                    .to_string(),
                     open_window: false,
                 });
             }
@@ -732,7 +828,11 @@ fn handle_command(
                 Ok(outcome) => {
                     let snapshot = build_snapshot(storage, env);
                     let notice = outcome.error_message.unwrap_or_else(|| {
-                        "已停用方案并保留外部修改的变量值".to_string()
+                        tr(
+                            "已停用方案并保留外部修改的变量值",
+                            "Deactivated profile while keeping external modifications",
+                        )
+                        .to_string()
                     });
                     send(WorkerEvent::StateUpdated {
                         snapshot,
@@ -775,9 +875,14 @@ fn handle_command(
             {
                 Ok(entry) => {
                     let snapshot = build_snapshot(storage, env);
+                    let notice = if is_en() {
+                        format!("Backup created: {}", entry.summary)
+                    } else {
+                        format!("已创建备份：{}", entry.summary)
+                    };
                     send(WorkerEvent::StateUpdated {
                         snapshot,
-                        notice: Some(format!("已创建备份：{}", entry.summary)),
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: None,
                     });
@@ -794,16 +899,26 @@ fn handle_command(
             for (k, v) in sys_map {
                 values.insert(normalize_key(&k), BaselineValue::Present(v));
             }
+            let desc = if is_en() {
+                format!("Manual backup of System Env (HKLM, {} items)", values.len())
+            } else {
+                format!("手动备份系统级环境变量（HKLM，{} 项）", values.len())
+            };
             let payload = BackupPayload::SystemEnvSnapshot {
-                description: format!("手动备份系统级环境变量（HKLM，{} 项）", values.len()),
+                description: desc,
                 values,
             };
             match storage.save_manual_backup(&payload) {
                 Ok(entry) => {
                     let snapshot = build_snapshot(storage, env);
+                    let notice = if is_en() {
+                        format!("System backup created: {}", entry.summary)
+                    } else {
+                        format!("已创建系统备份：{}", entry.summary)
+                    };
                     send(WorkerEvent::StateUpdated {
                         snapshot,
-                        notice: Some(format!("已创建系统备份：{}", entry.summary)),
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: None,
                     });
@@ -818,7 +933,7 @@ fn handle_command(
             match storage.load_backup(&backup_id) {
                 Ok(Some(payload)) => send(WorkerEvent::BackupContentLoaded { title, payload }),
                 Ok(None) => send(WorkerEvent::Error {
-                    message: "未找到对应的备份记录".to_string(),
+                    message: tr("未找到对应的备份记录", "Backup record not found").to_string(),
                     open_window: false,
                 }),
                 Err(e) => send(WorkerEvent::Error {
@@ -909,7 +1024,7 @@ fn handle_command(
                     });
                 }
                 Ok(None) => send(WorkerEvent::Error {
-                    message: "未找到对应的备份记录".to_string(),
+                    message: tr("未找到对应的备份记录", "Backup record not found").to_string(),
                     open_window: false,
                 }),
                 Err(e) => send(WorkerEvent::Error {
@@ -951,15 +1066,30 @@ fn handle_command(
 
             let bcast = env.broadcast_setting_change();
             let backup_id = uuid::Uuid::new_v4().to_string();
+            let pre_desc = if is_en() {
+                format!("Auto snapshot before restoring system backup ({})", description)
+            } else {
+                format!("恢复系统备份前自动快照（{}）", description)
+            };
+            let hist_summary = if is_en() {
+                format!("Restored System Env backup: {}", description)
+            } else {
+                format!("恢复系统级环境备份：{}", description)
+            };
+            let notice = if is_en() {
+                format!("Restored system backup: {}", description)
+            } else {
+                format!("已恢复系统级备份：{}", description)
+            };
             let backup_payload = BackupPayload::SystemEnvSnapshot {
-                description: format!("恢复系统备份前自动快照（{}）", description),
+                description: pre_desc,
                 values: pre_backup_values,
             };
             let entry = HistoryEntry {
                 id: uuid::Uuid::new_v4().to_string(),
                 timestamp: chrono::Utc::now(),
                 kind: HistoryActionKind::EnvRestore,
-                summary: format!("恢复系统级环境备份：{}", description),
+                summary: hist_summary,
                 success: true,
                 error_code: None,
                 profile_id: None,
@@ -980,7 +1110,7 @@ fn handle_command(
             });
             send(WorkerEvent::StateUpdated {
                 snapshot,
-                notice: Some(format!("已恢复系统级备份：{}", description)),
+                notice: Some(notice),
                 broadcast_warning: broadcast_warning(&bcast),
                 select_profile_id: None,
             });
@@ -991,10 +1121,17 @@ fn handle_command(
             path_entries,
             from_revision,
         } => {
-            let summary = Some(format!(
-                "从历史备份（v{}）恢复方案内容（当前生效环境不变，需重新应用）",
-                from_revision
-            ));
+            let summary = Some(if is_en() {
+                format!(
+                    "Restored profile content from backup (v{}; active env unchanged until reapplied)",
+                    from_revision
+                )
+            } else {
+                format!(
+                    "从历史备份（v{}）恢复方案内容（当前生效环境不变，需重新应用）",
+                    from_revision
+                )
+            });
             match storage.update_profile_content(
                 &profile_id,
                 &raw_text,
@@ -1004,12 +1141,20 @@ fn handle_command(
             ) {
                 Ok(p) => {
                     let snapshot = build_snapshot(storage, env);
-                    send(WorkerEvent::StateUpdated {
-                        snapshot,
-                        notice: Some(format!(
+                    let notice = if is_en() {
+                        format!(
+                            "Restored \"{}\" to v{} (reapply if active to update environment)",
+                            p.name, p.revision
+                        )
+                    } else {
+                        format!(
                             "已恢复方案「{}」的内容为 v{}（如方案已启用，请重新应用以更新环境变量）",
                             p.name, p.revision
-                        )),
+                        )
+                    };
+                    send(WorkerEvent::StateUpdated {
+                        snapshot,
+                        notice: Some(notice),
                         broadcast_warning: None,
                         select_profile_id: Some(p.id),
                     });
@@ -1021,6 +1166,9 @@ fn handle_command(
             }
         }
         WorkerCommand::SaveSettings { settings } => {
+            if let Some(lang) = settings.language {
+                set_language(lang);
+            }
             if let Err(e) = set_launch_at_startup(settings.launch_at_startup) {
                 send(WorkerEvent::Error {
                     message: e,
@@ -1037,7 +1185,7 @@ fn handle_command(
                 let snapshot = build_snapshot(storage, env);
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some("设置已保存".to_string()),
+                    notice: Some(tr("设置已保存", "Settings saved").to_string()),
                     broadcast_warning: None,
                     select_profile_id: None,
                 });
@@ -1051,12 +1199,21 @@ fn handle_command(
             reg_type,
         } => {
             if value.chars().count() > MAX_ENV_VALUE_LEN {
-                send(WorkerEvent::Error {
-                    message: format!(
+                let msg = if is_en() {
+                    format!(
+                        "Value for {} exceeds 8,191 characters (currently {})",
+                        key,
+                        value.chars().count()
+                    )
+                } else {
+                    format!(
                         "变量 {} 的值超过 8,191 字符限制（当前 {} 字符）",
                         key,
                         value.chars().count()
-                    ),
+                    )
+                };
+                send(WorkerEvent::Error {
+                    message: msg,
                     open_window: false,
                 });
                 return;
@@ -1085,9 +1242,18 @@ fn handle_command(
                 )
             {
                 let snapshot = build_snapshot(storage, env);
+                let notice = if is_en() {
+                    format!(
+                        "{} variable {} unchanged; no write or backup performed",
+                        scope.label(),
+                        key
+                    )
+                } else {
+                    format!("{}变量 {} 未发生变化，未写入也未备份", scope.label(), key)
+                };
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some(format!("{}变量 {} 未发生变化，未写入也未备份", scope.label(), key)),
+                    notice: Some(notice),
                     broadcast_warning: None,
                     select_profile_id: None,
                 });
@@ -1125,13 +1291,22 @@ fn handle_command(
 
             let bcast = env.broadcast_setting_change();
             let backup_id = uuid::Uuid::new_v4().to_string();
-            let summary = format!("直接修改{}变量：{}", scope.label(), key);
+            let summary = if is_en() {
+                format!("Direct edit {} variable: {}", scope.label(), key)
+            } else {
+                format!("直接修改{}变量：{}", scope.label(), key)
+            };
+            let backup_desc = if is_en() {
+                format!("{} (auto backup before edit)", summary)
+            } else {
+                format!("{}（修改前自动备份）", summary)
+            };
             let (kind_tag, bkind, backup_payload) = match scope {
                 EnvScope::System => (
                     "SystemEnvSnapshot",
                     BackupKind::SystemEnvSnapshot,
                     BackupPayload::SystemEnvSnapshot {
-                        description: format!("{}（修改前自动备份）", summary),
+                        description: backup_desc,
                         values: before_values,
                     },
                 ),
@@ -1139,7 +1314,7 @@ fn handle_command(
                     "UserEnvSnapshot",
                     BackupKind::UserEnvSnapshot,
                     BackupPayload::UserEnvSnapshot {
-                        description: format!("{}（修改前自动备份）", summary),
+                        description: backup_desc,
                         values: before_values,
                         applied_profile_id: storage
                             .load_applied_state()
@@ -1169,12 +1344,21 @@ fn handle_command(
             );
 
             let snapshot = build_snapshot(storage, env);
+            let notice = if is_en() {
+                format!(
+                    "Saved {} variable: {} (previous value encrypted & backed up)",
+                    scope.label(),
+                    key
+                )
+            } else {
+                format!("已写入{}变量：{}（已自动加密备份原值）", scope.label(), key)
+            };
             send(WorkerEvent::EnvViewsLoaded {
                 views: build_env_views(env),
             });
             send(WorkerEvent::StateUpdated {
                 snapshot,
-                notice: Some(format!("已写入{}变量：{}（已自动加密备份原值）", scope.label(), key)),
+                notice: Some(notice),
                 broadcast_warning: broadcast_warning(&bcast),
                 select_profile_id: None,
             });
@@ -1186,9 +1370,14 @@ fn handle_command(
             };
             if matches!(before_val, BaselineValue::Missing) {
                 let snapshot = build_snapshot(storage, env);
+                let notice = if is_en() {
+                    format!("{} variable {} does not exist", scope.label(), key)
+                } else {
+                    format!("{}变量 {} 不存在，无需删除或备份", scope.label(), key)
+                };
                 send(WorkerEvent::StateUpdated {
                     snapshot,
-                    notice: Some(format!("{}变量 {} 不存在，无需删除或备份", scope.label(), key)),
+                    notice: Some(notice),
                     broadcast_warning: None,
                     select_profile_id: None,
                 });
@@ -1211,13 +1400,22 @@ fn handle_command(
 
             let bcast = env.broadcast_setting_change();
             let backup_id = uuid::Uuid::new_v4().to_string();
-            let summary = format!("直接删除{}变量：{}", scope.label(), key);
+            let summary = if is_en() {
+                format!("Direct delete {} variable: {}", scope.label(), key)
+            } else {
+                format!("直接删除{}变量：{}", scope.label(), key)
+            };
+            let backup_desc = if is_en() {
+                format!("{} (auto backup before delete)", summary)
+            } else {
+                format!("{}（删除前自动备份）", summary)
+            };
             let (kind_tag, bkind, backup_payload) = match scope {
                 EnvScope::System => (
                     "SystemEnvSnapshot",
                     BackupKind::SystemEnvSnapshot,
                     BackupPayload::SystemEnvSnapshot {
-                        description: format!("{}（删除前自动备份）", summary),
+                        description: backup_desc,
                         values: before_values,
                     },
                 ),
@@ -1225,7 +1423,7 @@ fn handle_command(
                     "UserEnvSnapshot",
                     BackupKind::UserEnvSnapshot,
                     BackupPayload::UserEnvSnapshot {
-                        description: format!("{}（删除前自动备份）", summary),
+                        description: backup_desc,
                         values: before_values,
                         applied_profile_id: storage
                             .load_applied_state()
@@ -1255,12 +1453,21 @@ fn handle_command(
             );
 
             let snapshot = build_snapshot(storage, env);
+            let notice = if is_en() {
+                format!(
+                    "Deleted {} variable: {} (previous value encrypted & backed up)",
+                    scope.label(),
+                    key
+                )
+            } else {
+                format!("已删除{}变量：{}（已自动加密备份原值）", scope.label(), key)
+            };
             send(WorkerEvent::EnvViewsLoaded {
                 views: build_env_views(env),
             });
             send(WorkerEvent::StateUpdated {
                 snapshot,
-                notice: Some(format!("已删除{}变量：{}（已自动加密备份原值）", scope.label(), key)),
+                notice: Some(notice),
                 broadcast_warning: broadcast_warning(&bcast),
                 select_profile_id: None,
             });

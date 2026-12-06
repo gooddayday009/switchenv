@@ -5,6 +5,7 @@ use crate::core::model::{
 use crate::core::parser::parse_profile_text_with_path;
 use crate::core::path::{split_path_raw, PathEntryStatus};
 use crate::core::transfer::ExportFormat;
+use crate::i18n::{is_en, set_language, tr, Language};
 use crate::ui::{
     DirectEnvFormState, EditorMode, EnvTabMode, ImportTargetMode, PathEditMode, SwitchEnvApp,
     ValueDetailOrigin, ValueDetailState, VarFormState, VarOp, WorkspaceView,
@@ -28,7 +29,12 @@ fn truncate_value_preview(val: &str) -> (String, bool) {
     let count = val.chars().count();
     if count > VALUE_COLLAPSE_CHARS {
         let head: String = val.chars().take(VALUE_COLLAPSE_CHARS).collect();
-        (format!("{}…（共 {} 字符）", head, count), true)
+        let preview = if is_en() {
+            format!("{}… ({} chars)", head, count)
+        } else {
+            format!("{}…（共 {} 字符）", head, count)
+        };
+        (preview, true)
     } else {
         (val.to_string(), false)
     }
@@ -40,8 +46,11 @@ fn truncate_value_preview(val: &str) -> (String, bool) {
 
 pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let Some(profile) = app.selected_profile().cloned() else {
-        ui.empty("尚未选择或创建方案")
-            .description("点击左侧「＋」按钮新建一个环境变量方案。");
+        ui.empty(tr("尚未选择或创建方案", "No profile selected"))
+            .description(tr(
+                "点击左侧「＋」按钮新建一个环境变量方案。",
+                "Click the \"+\" button on the left to create an environment profile.",
+            ));
         return;
     };
 
@@ -77,7 +86,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             .border(1, theme.border)
             .bg(theme.surface)
             .children(|ui| {
-                let table_btn = ui.button("表格").small();
+                let table_btn = ui.button(tr("表格", "Table")).small();
                 let table_btn = if app.editor_mode == EditorMode::Table {
                     table_btn.primary()
                 } else {
@@ -88,7 +97,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     app.var_form = VarFormState::default();
                 }
 
-                let text_btn = ui.button("文本").small();
+                let text_btn = ui.button(tr("文本", "Text")).small();
                 let text_btn = if app.editor_mode == EditorMode::Text {
                     text_btn.primary()
                 } else {
@@ -97,6 +106,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 if text_btn.clicked() {
                     if !dirty {
                         app.text_draft = profile.raw_text.clone();
+                        app.reset_text_history_for(&profile.id, &profile.raw_text);
                     }
                     app.editor_mode = EditorMode::Text;
                     app.var_form = VarFormState::default();
@@ -106,7 +116,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let render_action_buttons = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
         if ui
-            .button("导入")
+            .button(tr("导入", "Import"))
             .icon(IconName::Download)
             .small()
             .ghost()
@@ -116,13 +126,13 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             ui.show_file_dialog(
                 "import_config_file",
                 FileDialog::open_file()
-                    .title("选择要导入的环境配置文件")
-                    .filter("环境配置文件", &["env", "json", "txt"]),
+                    .title(tr("选择要导入的环境配置文件", "Select Environment Config File to Import"))
+                    .filter(tr("环境配置文件", "Environment Config Files"), &["env", "json", "txt"]),
             );
         }
 
         if ui
-            .button("导出")
+            .button(tr("导出", "Export"))
             .icon(IconName::Upload)
             .small()
             .ghost()
@@ -133,7 +143,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         }
 
         if ui
-            .button("新增变量")
+            .button(tr("新增变量", "Add Variable"))
             .icon(IconName::Plus)
             .small()
             .disabled(dirty)
@@ -149,13 +159,13 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
         let (preview_label, preview_disabled, is_conflict_action) =
             if has_conflicts && is_active {
-                ("处理外部冲突", false, true)
+                (tr("处理外部冲突", "Resolve Conflicts"), false, true)
             } else if needs_reapply {
-                ("预览并重新应用", dirty, false)
+                (tr("预览并重新应用", "Preview & Reapply"), dirty, false)
             } else if is_up_to_date_active {
-                ("已生效", true, false)
+                (tr("已生效", "Active"), true, false)
             } else {
-                ("预览并切换", dirty, false)
+                (tr("预览并切换", "Preview & Switch"), dirty, false)
             };
 
         let preview_btn = ui
@@ -181,11 +191,16 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         }
     };
 
+    let count_label = if is_en() {
+        format!("{} item(s)", total_count)
+    } else {
+        format!("{} 项", total_count)
+    };
     if compact {
         ui.column().w_fill().gap(8).children(|ui| {
             ui.row().w_fill().center().gap(8).children(|ui| {
-                ui.text("变量");
-                ui.text(format!("{} 项", total_count)).muted();
+                ui.text(tr("变量", "Variables"));
+                ui.text(&count_label).muted();
                 ui.spacer();
                 render_mode_switch(app, ui);
             });
@@ -195,8 +210,8 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         });
     } else {
         ui.row().w_fill().center().gap(8).children(|ui| {
-            ui.text("变量");
-            ui.text(format!("{} 项", total_count)).muted();
+            ui.text(tr("变量", "Variables"));
+            ui.text(&count_label).muted();
             ui.spacer();
             render_mode_switch(app, ui);
             render_action_buttons(app, ui);
@@ -214,21 +229,27 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .border(1, theme.warning)
                     .center()
                     .children(|ui| {
-                        ui.text("文本模式有未保存的改动，保存或放弃后可继续编辑表格。");
+                        ui.text(tr(
+                            "文本模式有未保存的改动，保存或放弃后可继续编辑表格。",
+                            "Unsaved changes in Text mode. Save or discard them before editing in Table mode.",
+                        ));
                         ui.spacer();
-                        if ui.button("回到文本保存").small().clicked() {
+                        if ui.button(tr("回到文本保存", "Back to Text")).small().clicked() {
                             app.editor_mode = EditorMode::Text;
                         }
-                        if ui.button("放弃改动").small().ghost().clicked() {
+                        if ui.button(tr("放弃改动", "Discard")).small().ghost().clicked() {
                             app.discard_selected_draft();
                         }
                     });
             }
 
-            // Two-column Variable Table (变量名 | 值), auto-height with wrapping, collapse >140 chars & click to view/edit
+            // Two-column Variable Table (Name | Value), auto-height with wrapping, collapse >140 chars & click to view/edit
             if total_count == 0 {
-                ui.empty("尚未配置变量")
-                    .description("点击右上角「新增变量」或切换到「文本」模式粘贴。");
+                ui.empty(tr("尚未配置变量", "No variables configured"))
+                    .description(tr(
+                        "点击右上角「新增变量」或切换到「文本」模式粘贴。",
+                        "Click \"Add Variable\" above or switch to \"Text\" mode to paste.",
+                    ));
             } else {
                 let mut open_var_edit: Option<VarAction> = None;
                 let mut open_var_detail: Option<(String, String)> = None;
@@ -256,13 +277,13 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             .bg(theme.surface)
                             .children(|ui| {
                                 ui.column().w(key_col_w).children(|ui| {
-                                    ui.text("变量名").muted();
+                                    ui.text(tr("变量名", "Name")).muted();
                                 });
                                 ui.column().w_fill().min_w(0).children(|ui| {
-                                    ui.text("值").muted();
+                                    ui.text(tr("值", "Value")).muted();
                                 });
                                 ui.column().w(68).children(|ui| {
-                                    ui.text("操作").muted();
+                                    ui.text(tr("操作", "Action")).muted();
                                 });
                             });
 
@@ -295,7 +316,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                         .selectable();
                                                     if truncated {
                                                         if ui
-                                                            .button("查看全部")
+                                                            .button(tr("查看全部", "View Full"))
                                                             .icon(IconName::FileText)
                                                             .small()
                                                             .ghost()
@@ -307,13 +328,13 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                     }
                                                 }
                                                 VarAction::Unset { .. } => {
-                                                    ui.badge("删除").danger();
+                                                    ui.badge(tr("删除", "Unset")).danger();
                                                 }
                                             }
                                         });
                                         ui.column().w(68).children(|ui| {
                                             if ui
-                                                .button("编辑")
+                                                .button(tr("编辑", "Edit"))
                                                 .icon(IconName::Edit)
                                                 .small()
                                                 .ghost()
@@ -340,7 +361,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         ui.row().gap(4).items_center().children(|ui| {
                                             ui.text("PATH").mono();
                                             if !very_narrow {
-                                                ui.badge("用户前置").warning();
+                                                ui.badge(tr("用户前置", "User Prepend")).warning();
                                             }
                                         });
                                     });
@@ -355,11 +376,19 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                 .selectable();
                                         }
                                         if profile.path_entries.len() > PATH_COLLAPSE_ITEMS {
-                                            if ui
-                                                .button(format!(
+                                            let more_lbl = if is_en() {
+                                                format!(
+                                                    "… {} total, click to view/edit",
+                                                    profile.path_entries.len()
+                                                )
+                                            } else {
+                                                format!(
                                                     "… 共 {} 项，点击查看/编辑",
                                                     profile.path_entries.len()
-                                                ))
+                                                )
+                                            };
+                                            if ui
+                                                .button(more_lbl)
                                                 .small()
                                                 .ghost()
                                                 .clicked()
@@ -370,7 +399,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     });
                                     ui.column().w(68).children(|ui| {
                                         if ui
-                                            .button("编辑")
+                                            .button(tr("编辑", "Edit"))
                                             .icon(IconName::Edit)
                                             .small()
                                             .ghost()
@@ -423,32 +452,64 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             }
         }
         EditorMode::Text => {
-            ui.text("每行输入 KEY=VALUE、unset KEY 或 PATH=目录1;目录2（前置到用户 Path），以 # 开头为注释")
-                .muted();
+            ui.text(tr(
+                "每行输入 KEY=VALUE、unset KEY 或 PATH=目录1;目录2（前置到用户 Path），以 # 开头为注释",
+                "One entry per line: KEY=VALUE, unset KEY, or PATH=dir1;dir2 (prepended to user Path). Lines starting with # are comments.",
+            ))
+            .muted();
             let resp = ui
                 .textarea(&mut app.text_draft)
                 .multiline(10)
                 .w_fill()
                 .placeholder("API_BASE_URL=http://127.0.0.1:8080\nunset HTTPS_PROXY");
             if resp.changed() {
-                app.track_text_draft();
+                app.record_text_edit(false);
             }
             if let Some(ref err) = app.text_error {
                 ui.alert(err).danger();
             }
             ui.row().w_fill().center().gap(8).children(|ui| {
-                if ui.button("# 切换注释").small().clicked() {
+                if ui.button(tr("# 切换注释", "# Toggle Comment")).small().clicked() {
                     app.toggle_text_comments();
                 }
                 ui.kbd("Ctrl+/");
+                if ui
+                    .button(tr("撤销", "Undo"))
+                    .icon(IconName::Undo)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(tr("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))
+                    .disabled(!app.can_undo_text_draft())
+                    .clicked()
+                {
+                    app.undo_text_draft();
+                }
+                if ui
+                    .button(tr("重做", "Redo"))
+                    .icon(IconName::Redo)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(tr("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"))
+                    .disabled(!app.can_redo_text_draft())
+                    .clicked()
+                {
+                    app.redo_text_draft();
+                }
                 if dirty {
-                    ui.text("有未保存的改动").muted();
+                    ui.text(tr("有未保存的改动", "Unsaved changes")).muted();
                 } else if let Some(ref st) = app.text_status {
                     ui.text(st).muted();
                 }
                 ui.spacer();
+                if dirty {
+                    if ui.button(tr("放弃改动", "Discard")).small().ghost().clicked() {
+                        app.discard_selected_draft();
+                    }
+                }
                 if ui
-                    .button("保存文本")
+                    .button(tr("保存文本", "Save Text"))
                     .primary()
                     .small()
                     .disabled(!dirty)
@@ -471,9 +532,19 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         .center()
         .children(|ui| {
             ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-                ui.text("用户 Path 前置目录");
+                ui.text(tr("用户 Path 前置目录", "User Path Prepend Entries"));
                 let summary = if profile.path_entries.is_empty() {
-                    "未配置前置目录（保持原有用户 Path）".to_string()
+                    tr(
+                        "未配置前置目录（保持原有用户 Path）",
+                        "No prepend directories configured (keeps existing user Path)",
+                    )
+                    .to_string()
+                } else if is_en() {
+                    format!(
+                        "{} prepend dir(s): {}",
+                        profile.path_entries.len(),
+                        profile.path_entries.join(" ; ")
+                    )
                 } else {
                     format!(
                         "已配置 {} 项前置目录：{}",
@@ -484,7 +555,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.text(summary).muted().truncate().w_fill().selectable();
             });
             if ui
-                .button("编辑 Path")
+                .button(tr("编辑 Path", "Edit Path"))
                 .icon(IconName::Folder)
                 .disabled(dirty)
                 .clicked()
@@ -527,17 +598,25 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let mut do_save = false;
     ui.row().w_fill().items_center().gap(8).children(|ui| {
         ui.column().w_fill().min_w(0).gap(2).children(|ui| {
-            ui.heading(format!("{} · 编辑 Path", profile_name));
-            ui.text("仅前置到用户 Path（生效顺序：系统 → 方案前置 → 用户）")
-                .muted()
-                .truncate()
-                .w_fill();
+            let heading_txt = if is_en() {
+                format!("{} · Edit Path", profile_name)
+            } else {
+                format!("{} · 编辑 Path", profile_name)
+            };
+            ui.heading(heading_txt);
+            ui.text(tr(
+                "仅前置到用户 Path（生效顺序：系统 → 方案前置 → 用户）",
+                "Prepends to user Path only (effective order: System -> Profile Prepend -> User)",
+            ))
+            .muted()
+            .truncate()
+            .w_fill();
         });
-        if ui.button("返回方案").small().clicked() {
+        if ui.button(tr("返回方案", "Back")).small().clicked() {
             go_back = true;
         }
         if ui
-            .button("保存 Path 配置")
+            .button(tr("保存 Path 配置", "Save Path"))
             .primary()
             .small()
             .disabled(blocked_total > 0)
@@ -559,11 +638,18 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     if let Some(ref len_err) = length_error {
         ui.alert(len_err).danger();
     } else if blocked_total > 0 {
-        ui.alert(format!(
-            "存在 {} 项目录校验未通过，修正后才能保存。",
-            blocked_total
-        ))
-        .danger();
+        let alert_txt = if is_en() {
+            format!(
+                "{} directory entry(s) failed validation. Fix them before saving.",
+                blocked_total
+            )
+        } else {
+            format!(
+                "存在 {} 项目录校验未通过，修正后才能保存。",
+                blocked_total
+            )
+        };
+        ui.alert(alert_txt).danger();
     }
 
     // Handle folder picker result
@@ -576,10 +662,15 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         });
     }
 
-    // Toolbar: Prepend directories count + [列表] [文本] mode switch
+    // Toolbar: Prepend directories count + [List] [Text] mode switch
     ui.row().w_fill().items_center().gap(8).children(|ui| {
-        ui.text("前置目录");
-        ui.text(format!("{} 项", app.path_draft.len())).muted();
+        ui.text(tr("前置目录", "Prepend Directories"));
+        let path_cnt = if is_en() {
+            format!("{} item(s)", app.path_draft.len())
+        } else {
+            format!("{} 项", app.path_draft.len())
+        };
+        ui.text(path_cnt).muted();
         ui.spacer();
         ui.row()
             .p(2)
@@ -588,7 +679,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             .border(1, theme.border)
             .bg(theme.surface)
             .children(|ui| {
-                let list_btn = ui.button("列表").small();
+                let list_btn = ui.button(tr("列表", "List")).small();
                 let list_btn = if app.path_mode == PathEditMode::List {
                     list_btn.primary()
                 } else {
@@ -601,7 +692,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     app.path_mode = PathEditMode::List;
                 }
 
-                let text_btn = ui.button("文本").small();
+                let text_btn = ui.button(tr("文本", "Text")).small();
                 let text_btn = if app.path_mode == PathEditMode::Text {
                     text_btn.primary()
                 } else {
@@ -609,6 +700,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 };
                 if text_btn.clicked() {
                     app.path_text_draft = app.path_draft.join("\n");
+                    app.path_text_history.reset(app.path_text_draft.clone());
                     app.path_mode = PathEditMode::Text;
                 }
             });
@@ -619,16 +711,26 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             ui.row().w_fill().gap(8).children(|ui| {
                 let inp = ui
                     .text_input(&mut app.path_input)
-                    .placeholder("输入本地目录路径，例如 D:\\Tools\\jdk-21\\bin")
+                    .placeholder(tr(
+                        "输入本地目录路径，例如 D:\\Tools\\jdk-21\\bin",
+                        "Enter local directory path, e.g., D:\\Tools\\jdk-21\\bin",
+                    ))
                     .w_fill();
                 let enter_add = inp.submitted();
-                if ui.button("选择文件夹…").icon(IconName::FolderOpen).clicked() {
+                if ui
+                    .button(tr("选择文件夹…", "Browse…"))
+                    .icon(IconName::FolderOpen)
+                    .clicked()
+                {
                     ui.show_file_dialog(
                         "pick_path_folder",
-                        FileDialog::open_folder().title("选择要前置到用户 Path 的本地目录"),
+                        FileDialog::open_folder().title(tr(
+                            "选择要前置到用户 Path 的本地目录",
+                            "Select Local Directory to Prepend to User Path",
+                        )),
                     );
                 }
-                if ui.button("添加").icon(IconName::Plus).clicked() || enter_add {
+                if ui.button(tr("添加", "Add")).icon(IconName::Plus).clicked() || enter_add {
                     let trimmed = app.path_input.trim().to_string();
                     if !trimmed.is_empty() {
                         app.path_draft.push(trimmed);
@@ -649,8 +751,11 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .rounded(6)
                     .border(1, theme.border)
                     .children(|ui| {
-                        ui.text("尚未添加前置目录，可输入路径或点击「选择文件夹…」。")
-                            .muted();
+                        ui.text(tr(
+                            "尚未添加前置目录，可输入路径或点击「选择文件夹…」。",
+                            "No prepend directories yet. Type a path or click \"Browse…\".",
+                        ))
+                        .muted();
                     });
             } else {
                 let mut action_move: Option<(usize, isize)> = None;
@@ -688,16 +793,16 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         ui.text(&entry).mono().truncate().w_fill().selectable();
                                         match status {
                                             Some(PathEntryStatus::Valid { .. }) => {
-                                                ui.badge("通过").success();
+                                                ui.badge(tr("通过", "Valid")).success();
                                             }
                                             Some(PathEntryStatus::Duplicate { .. }) => {
-                                                ui.badge("重复").warning();
+                                                ui.badge(tr("重复", "Duplicate")).warning();
                                             }
                                             Some(PathEntryStatus::Blocked { .. }) => {
-                                                ui.badge("阻止").danger();
+                                                ui.badge(tr("阻止", "Blocked")).danger();
                                             }
                                             None => {
-                                                ui.badge("校验中…");
+                                                ui.badge(tr("校验中…", "Checking…"));
                                             }
                                         }
                                     });
@@ -716,7 +821,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 });
 
                                 if ui
-                                    .button("上移")
+                                    .button(tr("上移", "Move Up"))
                                     .icon(IconName::ArrowUp)
                                     .icon_only()
                                     .small()
@@ -727,7 +832,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     action_move = Some((i, -1));
                                 }
                                 if ui
-                                    .button("下移")
+                                    .button(tr("下移", "Move Down"))
                                     .icon(IconName::ArrowDown)
                                     .icon_only()
                                     .small()
@@ -738,7 +843,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     action_move = Some((i, 1));
                                 }
                                 if ui
-                                    .button("删除")
+                                    .button(tr("删除", "Remove"))
                                     .icon(IconName::Trash)
                                     .icon_only()
                                     .small()
@@ -774,9 +879,12 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .textarea(&mut app.path_text_draft)
                 .multiline(6)
                 .w_fill()
-                .placeholder("每行一个本地目录，顺序即前置优先级，# 开头为注释");
+                .placeholder(tr(
+                    "每行一个本地目录，顺序即前置优先级，# 开头为注释",
+                    "One local directory per line (order = prepend priority). Lines starting with # are comments.",
+                ));
             if resp.changed() {
-                app.sync_path_text_to_list();
+                app.record_path_text_edit(false);
             }
 
             let (blocked_count, warn_count) = app
@@ -798,16 +906,50 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .unwrap_or((0, 0));
 
             ui.row().w_fill().items_center().gap(8).children(|ui| {
-                if ui.button("# 切换注释").small().clicked() {
+                if ui.button(tr("# 切换注释", "# Toggle Comment")).small().clicked() {
                     app.toggle_path_text_comments();
                 }
                 ui.kbd("Ctrl+/");
+                if ui
+                    .button(tr("撤销", "Undo"))
+                    .icon(IconName::Undo)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(tr("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"))
+                    .disabled(!app.can_undo_path_text())
+                    .clicked()
+                {
+                    app.undo_path_text_draft();
+                }
+                if ui
+                    .button(tr("重做", "Redo"))
+                    .icon(IconName::Redo)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(tr("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"))
+                    .disabled(!app.can_redo_path_text())
+                    .clicked()
+                {
+                    app.redo_path_text_draft();
+                }
                 let status_str = if app.path_draft.is_empty() {
-                    "当前无前置目录".to_string()
+                    tr("当前无前置目录", "No prepend directories").to_string()
                 } else if blocked_count > 0 {
-                    format!("{} 项 · {} 项被阻止", app.path_draft.len(), blocked_count)
+                    if is_en() {
+                        format!("{} item(s) · {} blocked", app.path_draft.len(), blocked_count)
+                    } else {
+                        format!("{} 项 · {} 项被阻止", app.path_draft.len(), blocked_count)
+                    }
                 } else if warn_count > 0 {
-                    format!("{} 项 · {} 项重复", app.path_draft.len(), warn_count)
+                    if is_en() {
+                        format!("{} item(s) · {} duplicate", app.path_draft.len(), warn_count)
+                    } else {
+                        format!("{} 项 · {} 项重复", app.path_draft.len(), warn_count)
+                    }
+                } else if is_en() {
+                    format!("{} item(s) · Valid", app.path_draft.len())
                 } else {
                     format!("{} 项 · 校验通过", app.path_draft.len())
                 };
@@ -827,7 +969,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .children(|ui| {
                                     ui.row().gap(6).items_center().children(|ui| {
                                         ui.text(&v.raw).mono().truncate().w_fill().selectable();
-                                        ui.badge("阻止").danger();
+                                        ui.badge(tr("阻止", "Blocked")).danger();
                                     });
                                     ui.text(reason).text_color(theme.danger).w_fill().selectable();
                                 });
@@ -842,7 +984,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .children(|ui| {
                                     ui.row().gap(6).items_center().children(|ui| {
                                         ui.text(&v.raw).mono().truncate().w_fill().selectable();
-                                        ui.badge("重复").warning();
+                                        ui.badge(tr("重复", "Duplicate")).warning();
                                     });
                                     ui.text(reason).muted().w_fill().selectable();
                                 });
@@ -863,9 +1005,25 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             .count();
 
         let hit_title = if changed_hits > 0 {
-            format!("常用命令命中预览（{} 项变化/受系统级遮蔽）", changed_hits)
+            if is_en() {
+                format!(
+                    "Command Resolution Preview ({} changed / shadowed by System)",
+                    changed_hits
+                )
+            } else {
+                format!("常用命令命中预览（{} 项变化/受系统级遮蔽）", changed_hits)
+            }
         } else if preview.command_hits.is_empty() {
-            "常用命令命中预览（未检测到常见命令）".to_string()
+            tr(
+                "常用命令命中预览（未检测到常见命令）",
+                "Command Resolution Preview (no common commands detected)",
+            )
+            .to_string()
+        } else if is_en() {
+            format!(
+                "Command Resolution Preview ({} item(s) · unchanged)",
+                preview.command_hits.len()
+            )
         } else {
             format!("常用命令命中预览（{} 项 · 无变化）", preview.command_hits.len())
         };
@@ -875,7 +1033,11 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 ui.column().w_fill().gap(4).children(|ui| {
                     if preview.command_hits.is_empty() {
-                        ui.text("未在可解析 Path 中检测到常见开发命令。").muted();
+                        ui.text(tr(
+                            "未在可解析 Path 中检测到常见开发命令。",
+                            "No common developer commands found in resolvable Path directories.",
+                        ))
+                        .muted();
                     } else {
                         for hit in &preview.command_hits {
                             ui.row()
@@ -891,22 +1053,23 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         ui.text(&hit.command).mono().truncate().selectable();
                                     });
                                     if hit.changed {
-                                        ui.badge("变化").primary();
+                                        ui.badge(tr("变化", "Changed")).primary();
                                     } else if hit.system_shadows_new {
-                                        ui.badge("系统级优先").warning();
+                                        ui.badge(tr("系统级优先", "System First")).warning();
                                     } else {
-                                        ui.badge("无变化");
+                                        ui.badge(tr("无变化", "Unchanged"));
                                     }
+                                    let not_found = tr("未命中", "Not found");
                                     let detail = if hit.changed {
                                         format!(
                                             "{} → {}",
-                                            hit.before_hit.as_deref().unwrap_or("未命中"),
-                                            hit.after_hit.as_deref().unwrap_or("未命中")
+                                            hit.before_hit.as_deref().unwrap_or(not_found),
+                                            hit.after_hit.as_deref().unwrap_or(not_found)
                                         )
                                     } else {
                                         hit.after_hit
                                             .as_deref()
-                                            .unwrap_or("未命中")
+                                            .unwrap_or(not_found)
                                             .to_string()
                                     };
                                     ui.text(detail)
@@ -921,12 +1084,22 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 });
             });
 
-        let order_title = format!(
-            "有效 Path 顺序预览（系统 {} · 前置 {} · 用户 {}）",
-            preview.system_entries.len(),
-            preview.effective_prepend.len(),
-            preview.user_entries.len()
-        );
+        let order_title = if is_en() {
+            format!(
+                "Effective Path Order Preview (System {} · Prepend {} · User {})",
+                preview.system_entries.len(),
+                preview.effective_prepend.len(),
+                preview.user_entries.len()
+            )
+        } else {
+            format!(
+                "有效 Path 顺序预览（系统 {} · 前置 {} · 用户 {}）",
+                preview.system_entries.len(),
+                preview.effective_prepend.len(),
+                preview.user_entries.len()
+            )
+        };
+        let empty_entry_lbl = tr("（空条目）", "(empty entry)");
         ui.collapsible(order_title).children(|ui| {
             ui.column()
                 .w_fill()
@@ -936,14 +1109,14 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .border(1, theme.border)
                 .bg(theme.surface)
                 .children(|ui| {
-                    ui.text("系统级 Path（只读）").muted();
+                    ui.text(tr("系统级 Path（只读）", "System Path (read-only)")).muted();
                     if preview.system_entries.is_empty() {
-                        ui.text("  无").muted();
+                        ui.text(tr("  无", "  None")).muted();
                     } else {
                         for e in preview.system_entries.iter().take(8) {
                             ui.text(format!(
                                 "  • {}",
-                                if e.is_empty() { "（空条目）" } else { e }
+                                if e.is_empty() { empty_entry_lbl } else { e }
                             ))
                             .mono()
                             .muted()
@@ -952,14 +1125,18 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             .selectable();
                         }
                         if preview.system_entries.len() > 8 {
-                            ui.text(format!("  … 及其他 {} 项", preview.system_entries.len() - 8))
-                                .muted();
+                            let more = if is_en() {
+                                format!("  … and {} more", preview.system_entries.len() - 8)
+                            } else {
+                                format!("  … 及其他 {} 项", preview.system_entries.len() - 8)
+                            };
+                            ui.text(more).muted();
                         }
                     }
 
-                    ui.text("方案前置（本次生效）").muted();
+                    ui.text(tr("方案前置（本次生效）", "Profile Prepend (applied)")).muted();
                     if preview.effective_prepend.is_empty() {
-                        ui.text("  无").muted();
+                        ui.text(tr("  无", "  None")).muted();
                     } else {
                         for e in &preview.effective_prepend {
                             ui.text(format!("  + {}", e))
@@ -971,14 +1148,15 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         }
                     }
 
-                    ui.text("原有用户级 Path（只读）").muted();
+                    ui.text(tr("原有用户级 Path（只读）", "Existing User Path (read-only)"))
+                        .muted();
                     if preview.user_entries.is_empty() {
-                        ui.text("  无").muted();
+                        ui.text(tr("  无", "  None")).muted();
                     } else {
                         for e in preview.user_entries.iter().take(8) {
                             ui.text(format!(
                                 "  • {}",
-                                if e.is_empty() { "（空条目）" } else { e }
+                                if e.is_empty() { empty_entry_lbl } else { e }
                             ))
                             .mono()
                             .muted()
@@ -987,8 +1165,12 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             .selectable();
                         }
                         if preview.user_entries.len() > 8 {
-                            ui.text(format!("  … 及其他 {} 项", preview.user_entries.len() - 8))
-                                .muted();
+                            let more = if is_en() {
+                                format!("  … and {} more", preview.user_entries.len() - 8)
+                            } else {
+                                format!("  … 及其他 {} 项", preview.user_entries.len() - 8)
+                            };
+                            ui.text(more).muted();
                         }
                     }
                 });
@@ -1040,42 +1222,61 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let mut summary_parts = Vec::new();
     if add_n > 0 {
-        summary_parts.push(format!("新增 {}", add_n));
+        summary_parts.push(if is_en() {
+            format!("Add {}", add_n)
+        } else {
+            format!("新增 {}", add_n)
+        });
     }
     if upd_n > 0 {
-        summary_parts.push(format!("更新 {}", upd_n));
+        summary_parts.push(if is_en() {
+            format!("Update {}", upd_n)
+        } else {
+            format!("更新 {}", upd_n)
+        });
     }
     if rem_n > 0 {
-        summary_parts.push(format!("移除 {}", rem_n));
+        summary_parts.push(if is_en() {
+            format!("Remove {}", rem_n)
+        } else {
+            format!("移除 {}", rem_n)
+        });
     }
     if res_n > 0 {
-        summary_parts.push(format!("恢复 {}", res_n));
+        summary_parts.push(if is_en() {
+            format!("Restore {}", res_n)
+        } else {
+            format!("恢复 {}", res_n)
+        });
     }
     if path_changed {
-        summary_parts.push("Path 前置变更".to_string());
+        summary_parts.push(tr("Path 前置变更", "Path Prepend Changed").to_string());
     }
     let summary_text = if summary_parts.is_empty() {
-        "无变量变更".to_string()
+        tr("无变量变更", "No variable changes").to_string()
     } else {
         summary_parts.join(" · ")
     };
 
     ui.row().w_fill().center().gap(8).children(|ui| {
-        ui.heading("差异审阅");
-        ui.badge("作用域：当前用户");
+        ui.heading(tr("差异审阅", "Diff Review"));
+        ui.badge(tr("作用域：当前用户", "Scope: Current User"));
         ui.spacer();
         ui.text(summary_text).muted();
     });
 
     if !pending.plan.blocked_reasons.is_empty() {
         ui.alert(pending.plan.blocked_reasons.join("\n"))
-            .title("无法应用")
+            .title(tr("无法应用", "Cannot Apply"))
             .danger();
     }
 
     if pending.plan.diffs.is_empty() {
-        ui.alert("当前方案与生效环境没有变量差异。确认后将更新已应用状态记录。")
-            .primary();
+        ui.alert(tr(
+            "当前方案与生效环境没有变量差异。确认后将更新已应用状态记录。",
+            "No variable differences from the active environment. Confirm to update the applied state record.",
+        ))
+        .primary();
     } else {
         let added_path_set: HashSet<String> = pending
             .plan
@@ -1104,24 +1305,37 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .bg(theme.surface)
                     .children(|ui| {
                         ui.column().w(200).children(|ui| {
-                            ui.text("变量名").muted();
+                            ui.text(tr("变量名", "Name")).muted();
                         });
                         ui.column().w_fill().children(|ui| {
-                            ui.text("变更前（当前）").muted();
+                            ui.text(tr("变更前（当前）", "Before (Current)")).muted();
                         });
                         ui.column().w_fill().children(|ui| {
-                            ui.text("变更后（应用）").muted();
+                            ui.text(tr("变更后（应用）", "After (Applied)")).muted();
                         });
                     });
 
                 let groups = [
-                    (DiffCategory::Add, "新增用户值"),
-                    (DiffCategory::Update, "更新用户值"),
-                    (DiffCategory::Remove, "移除用户值"),
-                    (DiffCategory::Restore, "退出接管并恢复原值"),
-                    (DiffCategory::PathUpdate, "用户 Path 变更"),
-                    (DiffCategory::PathRestore, "恢复原有用户 Path"),
+                    (DiffCategory::Add, tr("新增用户值", "Add User Values")),
+                    (DiffCategory::Update, tr("更新用户值", "Update User Values")),
+                    (DiffCategory::Remove, tr("移除用户值", "Remove User Values")),
+                    (
+                        DiffCategory::Restore,
+                        tr("退出接管并恢复原值", "Release & Restore Originals"),
+                    ),
+                    (
+                        DiffCategory::PathUpdate,
+                        tr("用户 Path 变更", "User Path Changes"),
+                    ),
+                    (
+                        DiffCategory::PathRestore,
+                        tr("恢复原有用户 Path", "Restore Original User Path"),
+                    ),
                 ];
+
+                let unset_lbl = tr("（未设置）", "(unset)");
+                let empty_lbl = tr("（空条目）", "(empty entry)");
+                let not_found_lbl = tr("未命中", "Not found");
 
                 for (cat, title) in groups {
                     let items: Vec<_> = pending
@@ -1142,7 +1356,12 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         .bg(theme.surface)
                         .border(1, theme.border)
                         .children(|ui| {
-                            ui.text(format!("{}（{}）", title, items.len())).muted();
+                            let group_hdr = if is_en() {
+                                format!("{} ({})", title, items.len())
+                            } else {
+                                format!("{}（{}）", title, items.len())
+                            };
+                            ui.text(group_hdr).muted();
                         });
 
                     for item in items {
@@ -1160,32 +1379,46 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         match cat {
                                             DiffCategory::Add => {
                                                 if item.system_value.is_some() {
-                                                    ui.badge("新增用户同名值").warning();
+                                                    ui.badge(tr(
+                                                        "新增用户同名值",
+                                                        "Add User Override",
+                                                    ))
+                                                    .warning();
                                                 } else {
-                                                    ui.badge("新增").success();
+                                                    ui.badge(tr("新增", "Add")).success();
                                                 }
                                             }
                                             DiffCategory::Update => {
-                                                ui.badge("更新").primary();
+                                                ui.badge(tr("更新", "Update")).primary();
                                             }
                                             DiffCategory::Remove => {
-                                                ui.badge("移除用户值").danger();
+                                                ui.badge(tr("移除用户值", "Remove User Value"))
+                                                    .danger();
                                             }
                                             DiffCategory::Restore => {
-                                                ui.badge("恢复原值");
+                                                ui.badge(tr("恢复原值", "Restore"));
                                             }
                                             DiffCategory::PathUpdate => {
-                                                ui.badge("用户前置合并").warning();
+                                                ui.badge(tr("用户前置合并", "Prepend Merge"))
+                                                    .warning();
                                             }
                                             DiffCategory::PathRestore => {
-                                                ui.badge("恢复原 Path");
+                                                ui.badge(tr("恢复原 Path", "Restore Path"));
                                             }
                                         }
                                     });
                                     if item.system_value.is_some() {
-                                        ui.text("系统级原值保持不变").muted();
+                                        ui.text(tr(
+                                            "系统级原值保持不变",
+                                            "System-level value remains unchanged",
+                                        ))
+                                        .muted();
                                     } else if matches!(cat, DiffCategory::PathUpdate) {
-                                        ui.text("系统级 Path 保持优先").muted();
+                                        ui.text(tr(
+                                            "系统级 Path 保持优先",
+                                            "System Path keeps higher priority",
+                                        ))
+                                        .muted();
                                     }
                                 });
 
@@ -1201,11 +1434,11 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                             }
                                         };
                                         if raw.is_empty() {
-                                            ui.text("（未设置）").muted();
+                                            ui.text(unset_lbl).muted();
                                         } else {
                                             for seg in split_path_raw(&raw) {
                                                 ui.text(if seg.is_empty() {
-                                                    "（空条目）"
+                                                    empty_lbl
                                                 } else {
                                                     seg.as_str()
                                                 })
@@ -1236,7 +1469,7 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                             }
                                         };
                                         if raw.is_empty() {
-                                            ui.text("（未设置）").muted();
+                                            ui.text(unset_lbl).muted();
                                         } else {
                                             for seg in split_path_raw(&raw) {
                                                 if added_path_set
@@ -1249,7 +1482,7 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                         .selectable();
                                                 } else {
                                                     ui.text(if seg.is_empty() {
-                                                        "（空条目）"
+                                                        empty_lbl
                                                     } else {
                                                         seg.as_str()
                                                     })
@@ -1266,15 +1499,36 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                 .filter(|h| h.changed || h.system_shadows_new)
                                             {
                                                 let line = if h.changed {
+                                                    if is_en() {
+                                                        format!(
+                                                            "Command {} hit changed: {} -> {}",
+                                                            h.command,
+                                                            h.before_hit
+                                                                .as_deref()
+                                                                .unwrap_or(not_found_lbl),
+                                                            h.after_hit
+                                                                .as_deref()
+                                                                .unwrap_or(not_found_lbl)
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "命令 {} 命中变化：{} → {}",
+                                                            h.command,
+                                                            h.before_hit
+                                                                .as_deref()
+                                                                .unwrap_or(not_found_lbl),
+                                                            h.after_hit
+                                                                .as_deref()
+                                                                .unwrap_or(not_found_lbl)
+                                                        )
+                                                    }
+                                                } else if is_en() {
                                                     format!(
-                                                        "命令 {} 命中变化：{} → {}",
+                                                        "Command {} still resolved first by System Path: {}",
                                                         h.command,
-                                                        h.before_hit
-                                                            .as_deref()
-                                                            .unwrap_or("未命中"),
                                                         h.after_hit
                                                             .as_deref()
-                                                            .unwrap_or("未命中")
+                                                            .unwrap_or(not_found_lbl)
                                                     )
                                                 } else {
                                                     format!(
@@ -1282,7 +1536,7 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                         h.command,
                                                         h.after_hit
                                                             .as_deref()
-                                                            .unwrap_or("未命中")
+                                                            .unwrap_or(not_found_lbl)
                                                     )
                                                 };
                                                 ui.text(line).muted().w_fill();
@@ -1308,10 +1562,15 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     ui.row().w_fill().gap(8).children(|ui| {
         ui.spacer();
-        if ui.button("返回编辑").clicked() {
+        if ui.button(tr("返回编辑", "Back")).clicked() {
             do_cancel = true;
         }
-        if ui.button("应用变更").primary().disabled(blocked).clicked() {
+        if ui
+            .button(tr("应用变更", "Apply Changes"))
+            .primary()
+            .disabled(blocked)
+            .clicked()
+        {
             do_apply = true;
         }
     });
@@ -1336,13 +1595,19 @@ pub fn render_diff_review(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
 pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     ui.column().gap(4).children(|ui| {
-        ui.heading("外部改动冲突");
-        ui.text("受管变量已被外部修改，请核对后选择保留外部改动并停用，或取消操作")
-            .muted();
+        ui.heading(tr("外部改动冲突", "External Modification Conflicts"));
+        ui.text(tr(
+            "受管变量已被外部修改，请核对后选择保留外部改动并停用，或取消操作",
+            "Managed variables were modified externally. Review and deactivate while keeping external changes, or cancel.",
+        ))
+        .muted();
     });
 
-    ui.alert("检测到已接管的用户变量被 Windows 设置或其他工具修改。为避免覆盖外部改动，自动切换已暂停。")
-        .danger();
+    ui.alert(tr(
+        "检测到已接管的用户变量被 Windows 设置或其他工具修改。为避免覆盖外部改动，自动切换已暂停。",
+        "Managed user variables were modified by Windows Settings or another tool. Switching is paused to avoid overwriting external changes.",
+    ))
+    .danger();
 
     // Combine conflicted keys + unaffected managed keys (matching prototype lines 2003-2026)
     struct ConflictRowDisplay {
@@ -1360,7 +1625,11 @@ pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             key: c.key.clone(),
             actual: c.current.display(),
             expected: c.expected.display(),
-            resolution: "保留外部现值（放弃接管）".to_string(),
+            resolution: tr(
+                "保留外部现值（放弃接管）",
+                "Keep external value (release management)",
+            )
+            .to_string(),
         });
     }
     if let Some(ref applied) = app.applied {
@@ -1368,17 +1637,22 @@ pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             if conflicted_norms.contains(norm) {
                 continue;
             }
+            let res = if is_en() {
+                format!("Restore baseline: {}", managed.baseline.display())
+            } else {
+                format!("恢复基线：{}", managed.baseline.display())
+            };
             rows.push(ConflictRowDisplay {
                 key: managed.key.clone(),
                 actual: managed.expected.display(),
                 expected: managed.expected.display(),
-                resolution: format!("恢复基线：{}", managed.baseline.display()),
+                resolution: res,
             });
         }
     }
 
     if rows.is_empty() {
-        ui.text("当前无外部冲突。").muted();
+        ui.text(tr("当前无外部冲突。", "No external conflicts.")).muted();
     } else {
         let theme = ui.theme();
         ui.column()
@@ -1394,16 +1668,16 @@ pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .bg(theme.surface)
                     .children(|ui| {
                         ui.column().w(150).children(|ui| {
-                            ui.text("变量名").muted();
+                            ui.text(tr("变量名", "Name")).muted();
                         });
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            ui.text("当前现值（外部）").muted();
+                            ui.text(tr("当前现值（外部）", "Current (External)")).muted();
                         });
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            ui.text("SwitchEnv 预期值").muted();
+                            ui.text(tr("SwitchEnv 预期值", "SwitchEnv Expected")).muted();
                         });
                         ui.column().w(180).children(|ui| {
-                            ui.text("停用后处理").muted();
+                            ui.text(tr("停用后处理", "Action on Deactivate")).muted();
                         });
                     });
                 for r in &rows {
@@ -1438,11 +1712,11 @@ pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     ui.row().w_fill().gap(8).children(|ui| {
         ui.spacer();
-        if ui.button("取消").clicked() {
+        if ui.button(tr("取消", "Cancel")).clicked() {
             app.view = WorkspaceView::ProfileEditor;
         }
         if ui
-            .button("停用并保留外部改动")
+            .button(tr("停用并保留外部改动", "Deactivate & Keep External"))
             .danger()
             .disabled(app.applied.is_none())
             .clicked()
@@ -1461,9 +1735,12 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().gap(4).children(|ui| {
-        ui.heading("系统Env");
-        ui.text("查看新进程生效环境；在「系统级」或「用户级」页可直接新增、修改或删除变量")
-            .muted();
+        ui.heading(tr("系统Env", "System Env"));
+        ui.text(tr(
+            "查看新进程生效环境；在「系统级」或「用户级」页可直接新增、修改或删除变量",
+            "Inspect the effective environment for new processes; add, edit, or delete variables directly in System or User tabs.",
+        ))
+        .muted();
     });
 
     let (total_all, is_elevated) = app
@@ -1498,9 +1775,9 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             .bg(theme.surface)
             .children(|ui| {
                 let tabs = [
-                    (EnvTabMode::Effective, "当前生效项"),
-                    (EnvTabMode::System, "系统级"),
-                    (EnvTabMode::User, "用户级"),
+                    (EnvTabMode::Effective, tr("当前生效项", "Effective")),
+                    (EnvTabMode::System, tr("系统级", "System")),
+                    (EnvTabMode::User, tr("用户级", "User")),
                 ];
                 for (mode, label) in tabs {
                     let btn = ui.button(label).small();
@@ -1520,8 +1797,8 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let render_env_actions = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
         if let Some(scope) = editable_scope {
             let add_label = match scope {
-                EnvScope::System => "新增系统变量",
-                EnvScope::User => "新增用户变量",
+                EnvScope::System => tr("新增系统变量", "Add System Var"),
+                EnvScope::User => tr("新增用户变量", "Add User Var"),
             };
             if ui.button(add_label).icon(IconName::Plus).small().clicked() {
                 app.direct_env_form = DirectEnvFormState {
@@ -1537,7 +1814,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             }
         }
         if ui
-            .button("导出")
+            .button(tr("导出", "Export"))
             .icon(IconName::Upload)
             .small()
             .ghost()
@@ -1545,15 +1822,24 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         {
             if let Some(ref views) = app.env_views {
                 let (title, rows) = match app.env_tab {
-                    EnvTabMode::Effective => ("当前生效环境", views.effective.clone()),
-                    EnvTabMode::System => ("系统级环境变量", views.system.clone()),
-                    EnvTabMode::User => ("用户级环境变量", views.user.clone()),
+                    EnvTabMode::Effective => (
+                        tr("当前生效环境", "Effective Environment"),
+                        views.effective.clone(),
+                    ),
+                    EnvTabMode::System => (
+                        tr("系统级环境变量", "System Environment"),
+                        views.system.clone(),
+                    ),
+                    EnvTabMode::User => (
+                        tr("用户级环境变量", "User Environment"),
+                        views.user.clone(),
+                    ),
                 };
                 app.open_export_for_env_rows(title, &rows);
             }
         }
         if ui
-            .button("刷新")
+            .button(tr("刷新", "Refresh"))
             .icon(IconName::Refresh)
             .small()
             .ghost()
@@ -1593,10 +1879,13 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .bg(theme.surface)
                 .items_center()
                 .children(|ui| {
-                    ui.badge("管理员模式").success();
-                    ui.text("当前具备管理员权限，可直接修改系统级环境变量（HKLM）。")
-                        .muted()
-                        .w_fill();
+                    ui.badge(tr("管理员模式", "Administrator")).success();
+                    ui.text(tr(
+                        "当前具备管理员权限，可直接修改系统级环境变量（HKLM）。",
+                        "Running with administrator privileges. You can directly edit System environment variables (HKLM).",
+                    ))
+                    .muted()
+                    .w_fill();
                 });
         } else if compact {
             ui.column()
@@ -1606,10 +1895,18 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .rounded(6)
                 .border(1, theme.warning)
                 .children(|ui| {
-                    ui.text("修改系统级环境变量（HKLM）需要管理员权限。")
-                        .w_fill()
-                        .selectable();
-                    if ui.button("以管理员身份重启").primary().small().clicked() {
+                    ui.text(tr(
+                        "修改系统级环境变量（HKLM）需要管理员权限。",
+                        "Administrator privileges are required to edit System environment variables (HKLM).",
+                    ))
+                    .w_fill()
+                    .selectable();
+                    if ui
+                        .button(tr("以管理员身份重启", "Restart as Admin"))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
                         do_relaunch = true;
                     }
                 });
@@ -1622,10 +1919,18 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .border(1, theme.warning)
                 .center()
                 .children(|ui| {
-                    ui.text("修改系统级环境变量（HKLM）需要管理员权限。")
-                        .w_fill()
-                        .selectable();
-                    if ui.button("以管理员身份重启").primary().small().clicked() {
+                    ui.text(tr(
+                        "修改系统级环境变量（HKLM）需要管理员权限。",
+                        "Administrator privileges are required to edit System environment variables (HKLM).",
+                    ))
+                    .w_fill()
+                    .selectable();
+                    if ui
+                        .button(tr("以管理员身份重启", "Restart as Admin"))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
                         do_relaunch = true;
                     }
                 });
@@ -1636,7 +1941,8 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     }
 
     let Some(ref views) = app.env_views else {
-        ui.text("正在读取环境变量…").muted();
+        ui.text(tr("正在读取环境变量…", "Loading environment variables…"))
+            .muted();
         return;
     };
 
@@ -1661,7 +1967,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         let search = ui
             .text_input(&mut app.env_search)
             .icon(IconName::Search)
-            .placeholder("筛选变量名或值...")
+            .placeholder(tr("筛选变量名或值...", "Filter by name or value..."))
             .small();
         if compact {
             search.w_fill();
@@ -1670,7 +1976,13 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             ui.spacer();
         }
         let count_text = if q.is_empty() {
-            format!("{} 项", total_all.unwrap_or(0))
+            if is_en() {
+                format!("{} item(s)", total_all.unwrap_or(0))
+            } else {
+                format!("{} 项", total_all.unwrap_or(0))
+            }
+        } else if is_en() {
+            format!("{} / {} item(s)", filtered.len(), total_all.unwrap_or(0))
         } else {
             format!("{} / {} 项", filtered.len(), total_all.unwrap_or(0))
         };
@@ -1678,7 +1990,10 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     });
 
     if filtered.is_empty() {
-        ui.empty("没有匹配的环境变量。");
+        ui.empty(tr(
+            "没有匹配的环境变量。",
+            "No matching environment variables.",
+        ));
         return;
     }
 
@@ -1686,10 +2001,8 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let mut detail_target: Option<ValueDetailState> = None;
     let env_key_w = if very_narrow { 120.0 } else { 220.0 };
     let env_act_w = if editable_scope.is_some() { 112.0 } else { 52.0 };
+    let empty_entry_lbl = tr("（空条目）", "(empty entry)");
 
-    // Responsive layout:
-    // - Compact/small screen (<780px): 2-row card per item (top: Key + actions, bottom: full-width wrapped Value)
-    // - Wide screen (>=780px): 3-column table (变量名 | 值 | 操作)
     ui.column()
         .w_fill()
         .rounded(6)
@@ -1704,13 +2017,13 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .bg(theme.surface)
                     .children(|ui| {
                         ui.column().w(env_key_w).children(|ui| {
-                            ui.text("变量名").muted();
+                            ui.text(tr("变量名", "Name")).muted();
                         });
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            ui.text("值").muted();
+                            ui.text(tr("值", "Value")).muted();
                         });
                         ui.column().w(env_act_w).children(|ui| {
-                            ui.text("操作").muted();
+                            ui.text(tr("操作", "Action")).muted();
                         });
                     });
             }
@@ -1736,7 +2049,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             ui.row().w_fill().items_center().gap(6).children(|ui| {
                                 ui.text(&item.key).mono().truncate().w_fill().selectable();
                                 if ui
-                                    .button("查看")
+                                    .button(tr("查看", "View"))
                                     .icon(IconName::FileText)
                                     .icon_only()
                                     .small()
@@ -1751,7 +2064,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 }
                                 if let Some(scope) = editable_scope {
                                     if ui
-                                        .button("编辑")
+                                        .button(tr("编辑", "Edit"))
                                         .icon(IconName::Edit)
                                         .icon_only()
                                         .small()
@@ -1776,7 +2089,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 let segs = split_path_raw(&item.value);
                                 for seg in segs.iter().take(PATH_COLLAPSE_ITEMS) {
                                     ui.text(if seg.is_empty() {
-                                        "（空条目）"
+                                        empty_entry_lbl
                                     } else {
                                         seg.as_str()
                                     })
@@ -1787,12 +2100,12 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     .selectable();
                                 }
                                 if segs.len() > PATH_COLLAPSE_ITEMS {
-                                    if ui
-                                        .button(format!("… 共 {} 项，点击查看全部", segs.len()))
-                                        .small()
-                                        .ghost()
-                                        .clicked()
-                                    {
+                                    let more = if is_en() {
+                                        format!("… {} total, click to view all", segs.len())
+                                    } else {
+                                        format!("… 共 {} 项，点击查看全部", segs.len())
+                                    };
+                                    if ui.button(more).small().ghost().clicked() {
                                         detail_target = Some(ValueDetailState {
                                             key: item.key.clone(),
                                             value: item.value.clone(),
@@ -1810,7 +2123,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     .selectable();
                                 if truncated {
                                     if ui
-                                        .button("查看全部")
+                                        .button(tr("查看全部", "View Full"))
                                         .icon(IconName::FileText)
                                         .small()
                                         .ghost()
@@ -1842,7 +2155,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     let segs = split_path_raw(&item.value);
                                     for seg in segs.iter().take(PATH_COLLAPSE_ITEMS) {
                                         ui.text(if seg.is_empty() {
-                                            "（空条目）"
+                                            empty_entry_lbl
                                         } else {
                                             seg.as_str()
                                         })
@@ -1853,12 +2166,12 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         .selectable();
                                     }
                                     if segs.len() > PATH_COLLAPSE_ITEMS {
-                                        if ui
-                                            .button(format!("… 共 {} 项，点击查看全部", segs.len()))
-                                            .small()
-                                            .ghost()
-                                            .clicked()
-                                        {
+                                        let more = if is_en() {
+                                            format!("… {} total, click to view all", segs.len())
+                                        } else {
+                                            format!("… 共 {} 项，点击查看全部", segs.len())
+                                        };
+                                        if ui.button(more).small().ghost().clicked() {
                                             detail_target = Some(ValueDetailState {
                                                 key: item.key.clone(),
                                                 value: item.value.clone(),
@@ -1876,7 +2189,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         .selectable();
                                     if truncated {
                                         if ui
-                                            .button("查看全部")
+                                            .button(tr("查看全部", "View Full"))
                                             .icon(IconName::FileText)
                                             .small()
                                             .ghost()
@@ -1893,7 +2206,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             });
                             ui.row().w(env_act_w).gap(4).items_center().children(|ui| {
                                 if ui
-                                    .button("查看")
+                                    .button(tr("查看", "View"))
                                     .icon(IconName::FileText)
                                     .icon_only()
                                     .small()
@@ -1908,7 +2221,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 }
                                 if let Some(scope) = editable_scope {
                                     if ui
-                                        .button("编辑")
+                                        .button(tr("编辑", "Edit"))
                                         .icon(IconName::Edit)
                                         .small()
                                         .ghost()
@@ -1962,16 +2275,19 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().gap(4).children(|ui| {
-        ui.heading("历史与备份");
-        ui.text("后量子加密存储（NIST FIPS 203 ML-KEM-1024 + AES-256-GCM）· 记录方案修改、应用、停用、恢复与手动备份")
-            .muted();
+        ui.heading(tr("历史与备份", "History & Backups"));
+        ui.text(tr(
+            "后量子加密存储（NIST FIPS 203 ML-KEM-1024 + AES-256-GCM）· 记录方案修改、应用、停用、恢复与手动备份",
+            "Post-quantum encrypted storage (NIST FIPS 203 ML-KEM-1024 + AES-256-GCM) · Tracks edits, switches, deactivations, restores, and manual backups",
+        ))
+        .muted();
     });
 
     ui.row().w_fill().center().gap(8).children(|ui| {
-        ui.text("操作记录");
+        ui.text(tr("操作记录", "Activity Log"));
         ui.spacer();
         if ui
-            .button("备份系统变量")
+            .button(tr("备份系统变量", "Backup System Env"))
             .icon(IconName::Plus)
             .small()
             .ghost()
@@ -1979,14 +2295,21 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         {
             app.worker.send(WorkerCommand::CreateManualSystemBackup);
         }
-        if ui.button("创建备份").icon(IconName::Plus).small().clicked() {
+        if ui
+            .button(tr("创建备份", "Create Backup"))
+            .icon(IconName::Plus)
+            .small()
+            .clicked()
+        {
             app.worker.send(WorkerCommand::CreateManualBackup);
         }
     });
 
     if app.history.is_empty() {
-        ui.empty("暂无操作记录")
-            .description("修改方案、修改系统/用户变量或点击右上角「创建备份」后将显示在此处。");
+        ui.empty(tr("暂无操作记录", "No history yet")).description(tr(
+            "修改方案、修改系统/用户变量或点击右上角「创建备份」后将显示在此处。",
+            "Profile edits, environment changes, and manual backups will appear here.",
+        ));
         return;
     }
 
@@ -2009,13 +2332,13 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .bg(theme.surface)
                     .children(|ui| {
                         ui.column().w(145).children(|ui| {
-                            ui.text("时间").muted();
+                            ui.text(tr("时间", "Time")).muted();
                         });
                         ui.column().w_fill().min_w(0).children(|ui| {
-                            ui.text("操作").muted();
+                            ui.text(tr("操作", "Action")).muted();
                         });
                         ui.column().w(196).children(|ui| {
-                            ui.text("备份").muted();
+                            ui.text(tr("备份", "Backup")).muted();
                         });
                     });
             }
@@ -2048,7 +2371,7 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     if entry.backup_kind
                                         == Some(crate::core::model::BackupKind::SystemEnvSnapshot)
                                     {
-                                        ui.badge("系统级").warning();
+                                        ui.badge(tr("系统级", "System")).warning();
                                     }
                                     ui.spacer();
                                     ui.text(&local_ts).muted();
@@ -2057,7 +2380,7 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 if let Some(ref bid) = entry.backup_id {
                                     ui.row().w_fill().gap(6).children(|ui| {
                                         if ui
-                                            .button("查看内容")
+                                            .button(tr("查看内容", "Inspect"))
                                             .icon(IconName::FileText)
                                             .small()
                                             .ghost()
@@ -2069,11 +2392,11 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                             });
                                         }
                                         let btn_label = if missing_profile {
-                                            "方案已删"
+                                            tr("方案已删", "Deleted")
                                         } else if is_manual {
-                                            "恢复备份"
+                                            tr("恢复备份", "Restore")
                                         } else {
-                                            "恢复前状态"
+                                            tr("恢复前状态", "Rollback")
                                         };
                                         if ui
                                             .button(btn_label)
@@ -2109,7 +2432,7 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                 crate::core::model::BackupKind::SystemEnvSnapshot,
                                             )
                                         {
-                                            ui.badge("系统级").warning();
+                                            ui.badge(tr("系统级", "System")).warning();
                                         }
                                     });
                                     ui.text(&entry.summary).muted().w_fill().selectable();
@@ -2117,7 +2440,7 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 ui.row().w(196).gap(6).children(|ui| {
                                     if let Some(ref bid) = entry.backup_id {
                                         if ui
-                                            .button("查看内容")
+                                            .button(tr("查看内容", "Inspect"))
                                             .icon(IconName::FileText)
                                             .small()
                                             .ghost()
@@ -2129,11 +2452,11 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                             });
                                         }
                                         let btn_label = if missing_profile {
-                                            "方案已删"
+                                            tr("方案已删", "Deleted")
                                         } else if is_manual {
-                                            "恢复备份"
+                                            tr("恢复备份", "Restore")
                                         } else {
-                                            "恢复前状态"
+                                            tr("恢复前状态", "Rollback")
                                         };
                                         if ui
                                             .button(btn_label)
@@ -2162,42 +2485,57 @@ pub fn render_history(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 pub fn render_notes_dialog(ui: &mut Ui<'_>) {
     let w = dialog_width(ui, 480.0);
     ui.dialog("notes_dialog")
-        .title("注意事项")
+        .title(tr("注意事项", "Important Notes"))
         .children(|ui| {
             ui.column().w(w).gap(10).children(|ui| {
-                ui.text("应用范围与系统变量");
-                ui.text("方案默认写入当前用户（HKCU\\Environment），停用时恢复首次接管前的值。在「系统Env → 系统级」中可直接新增、修改或删除系统级变量（需管理员权限，可一键提权重启）。")
-                    .muted()
-                    .w_fill()
-                    .selectable();
+                ui.text(tr("应用范围与系统变量", "Scope & System Variables"));
+                ui.text(tr(
+                    "方案默认写入当前用户（HKCU\\Environment），停用时恢复首次接管前的值。在「系统Env → 系统级」中可直接新增、修改或删除系统级变量（需管理员权限，可一键提权重启）。",
+                    "Profiles write to the current user registry (HKCU\\Environment) by default and restore original values when deactivated. In System Env -> System, you can edit system-level variables (requires admin elevation).",
+                ))
+                .muted()
+                .w_fill()
+                .selectable();
 
-                ui.text("本地数据与备份加密");
-                ui.text("方案、已应用状态与全部历史备份均采用 NIST FIPS 203 ML-KEM-1024 + HKDF-SHA3-256 + AES-256-GCM 后量子信封加密，主密钥由当前用户 Windows DPAPI 保护。")
-                    .muted()
-                    .w_fill()
-                    .selectable();
+                ui.text(tr("本地数据与备份加密", "Local Storage & Backup Encryption"));
+                ui.text(tr(
+                    "方案、已应用状态与全部历史备份均采用 NIST FIPS 203 ML-KEM-1024 + HKDF-SHA3-256 + AES-256-GCM 后量子信封加密，主密钥由当前用户 Windows DPAPI 保护。",
+                    "All profiles, applied states, settings, and backups are encrypted with NIST FIPS 203 ML-KEM-1024 + HKDF-SHA3-256 + AES-256-GCM post-quantum envelopes; the master key is protected by Windows DPAPI.",
+                ))
+                .muted()
+                .w_fill()
+                .selectable();
 
-                ui.text("同名优先级");
-                ui.text("普通同名变量通常以用户级为准。方案文本中，最后一条未注释的同名定义生效。")
-                    .muted()
-                    .w_fill()
-                    .selectable();
+                ui.text(tr("同名优先级", "Duplicate Key Precedence"));
+                ui.text(tr(
+                    "普通同名变量通常以用户级为准。方案文本中，最后一条未注释的同名定义生效。",
+                    "User-level variables generally override same-name system variables. Within profile text, the last uncommented definition for a key takes effect.",
+                ))
+                .muted()
+                .w_fill()
+                .selectable();
 
-                ui.text("Path 变更");
-                ui.text("系统 Path 在前，用户 Path 在后。Path 使用专用流程检查目录和命令命中变化，确认后随方案应用。")
-                    .muted()
-                    .w_fill()
-                    .selectable();
+                ui.text(tr("Path 变更", "Path Changes"));
+                ui.text(tr(
+                    "系统 Path 在前，用户 Path 在后。Path 使用专用流程检查目录和命令命中变化，确认后随方案应用。",
+                    "System Path always precedes User Path. Path entries go through a dedicated safety check and command resolution preview before applying.",
+                ))
+                .muted()
+                .w_fill()
+                .selectable();
 
-                ui.text("生效时间");
-                ui.text("用新开的验证终端核对。已打开的终端和 IDE 可能仍使用原环境。")
-                    .muted()
-                    .w_fill()
-                    .selectable();
+                ui.text(tr("生效时间", "When Changes Take Effect"));
+                ui.text(tr(
+                    "用新开的验证终端核对。已打开的终端和 IDE 可能仍使用原环境。",
+                    "Use the Verify Terminal button to inspect newly spawned environments. Already-running terminals and IDEs keep their initial environment until restarted.",
+                ))
+                .muted()
+                .w_fill()
+                .selectable();
 
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
-                    if ui.button("关闭").primary().clicked() {
+                    if ui.button(tr("关闭", "Close")).primary().clicked() {
                         ui.close_dialog("notes_dialog");
                     }
                 });
@@ -2207,21 +2545,39 @@ pub fn render_notes_dialog(ui: &mut Ui<'_>) {
 
 pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let mut changed = false;
+    let mut lang_changed = false;
     let mut do_relaunch_admin = false;
     let is_elevated = crate::platform::windows::is_process_elevated();
     let w = dialog_width(ui, 420.0);
+    let mut selected_lang = app.settings.resolved_language();
+
     ui.dialog("settings_dialog")
-        .title("设置")
+        .title(tr("设置", "Settings"))
         .children(|ui| {
             ui.column().w(w).gap(12).children(|ui| {
-                ui.text("外观");
+                ui.text(tr("语言 / Language", "Language / 语言"));
+                if ui
+                    .select(
+                        &mut selected_lang,
+                        &[(Language::ZhCn, "简体中文"), (Language::En, "English")],
+                    )
+                    .w_fill()
+                    .changed()
+                {
+                    app.settings.language = Some(selected_lang);
+                    set_language(selected_lang);
+                    changed = true;
+                    lang_changed = true;
+                }
+
+                ui.text(tr("外观", "Appearance"));
                 if ui
                     .select(
                         &mut app.settings.appearance,
                         &[
-                            (AppearanceSetting::Auto, "跟随 Windows"),
-                            (AppearanceSetting::Light, "浅色"),
-                            (AppearanceSetting::Dark, "深色"),
+                            (AppearanceSetting::Auto, tr("跟随 Windows", "Follow Windows")),
+                            (AppearanceSetting::Light, tr("浅色", "Light")),
+                            (AppearanceSetting::Dark, tr("深色", "Dark")),
                         ],
                     )
                     .w_fill()
@@ -2230,13 +2586,22 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     changed = true;
                 }
 
-                ui.text("点击关闭按钮时");
+                ui.text(tr("点击关闭按钮时", "When Closing Window"));
                 if ui
                     .select(
                         &mut app.settings.close_behavior,
                         &[
-                            (CloseBehavior::Tray, "收起到系统托盘（推荐）"),
-                            (CloseBehavior::Exit, "退出 SwitchEnv（已应用环境变量保持不变）"),
+                            (
+                                CloseBehavior::Tray,
+                                tr("收起到系统托盘（推荐）", "Minimize to System Tray (Recommended)"),
+                            ),
+                            (
+                                CloseBehavior::Exit,
+                                tr(
+                                    "退出 SwitchEnv（已应用环境变量保持不变）",
+                                    "Exit SwitchEnv (applied env vars remain active)",
+                                ),
+                            ),
                         ],
                     )
                     .w_fill()
@@ -2245,62 +2610,89 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     changed = true;
                 }
 
-                ui.text("启动选项");
+                ui.text(tr("启动选项", "Startup Options"));
                 ui.row().w_fill().center().gap(8).children(|ui| {
                     if ui
-                        .switch(&mut app.settings.run_as_admin, "以管理员身份启动")
+                        .switch(
+                            &mut app.settings.run_as_admin,
+                            tr("以管理员身份启动", "Run as Administrator"),
+                        )
                         .changed()
                     {
                         changed = true;
                     }
                     ui.spacer();
                     if is_elevated {
-                        ui.badge("已提权").success();
+                        ui.badge(tr("已提权", "Elevated")).success();
                     }
                 });
                 if app.settings.run_as_admin && !is_elevated {
                     ui.row().w_fill().center().gap(8).children(|ui| {
-                        ui.text("下次启动将自动请求管理员权限").muted().w_fill();
-                        if ui.button("立即提权重启").small().clicked() {
+                        ui.text(tr(
+                            "下次启动将自动请求管理员权限",
+                            "Will request admin elevation on next launch",
+                        ))
+                        .muted()
+                        .w_fill();
+                        if ui
+                            .button(tr("立即提权重启", "Restart as Admin"))
+                            .small()
+                            .clicked()
+                        {
                             do_relaunch_admin = true;
                         }
                     });
                 }
 
                 if ui
-                    .switch(&mut app.settings.launch_at_startup, "开机自动启动")
+                    .switch(
+                        &mut app.settings.launch_at_startup,
+                        tr("开机自动启动", "Launch at Windows Startup"),
+                    )
                     .changed()
                 {
                     changed = true;
                 }
 
-                ui.text("命令行工具 (CLI)");
+                ui.text(tr("命令行工具 (CLI)", "Command-Line Tool (CLI)"));
                 if ui
                     .switch(
                         &mut app.settings.cli_enabled,
-                        "启用命令行工具（switchenv-cli）",
+                        tr(
+                            "启用命令行工具（switchenv-cli）",
+                            "Enable Command-Line Tool (switchenv-cli)",
+                        ),
                     )
                     .changed()
                 {
                     changed = true;
                 }
                 if app.settings.cli_enabled {
-                    ui.text("已启用：可在终端使用 switchenv-cli list / status / show / use / off 查询与切换方案")
-                        .muted();
+                    ui.text(tr(
+                        "已启用：可在终端使用 switchenv-cli list / status / use / off 查询与切换方案（仅显示变量名，不输出变量值）",
+                        "Enabled: use switchenv-cli list / status / use / off in terminal (displays key names only, never prints values)",
+                    ))
+                    .muted();
                 } else {
-                    ui.text("未启用：命令行工具将拒绝查询与切换操作")
-                        .muted();
+                    ui.text(tr(
+                        "未启用：命令行工具将拒绝查询与切换操作",
+                        "Disabled: CLI commands will be rejected until enabled",
+                    ))
+                    .muted();
                 }
 
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
-                    if ui.button("关闭").primary().clicked() {
+                    if ui.button(tr("关闭", "Close")).primary().clicked() {
                         ui.close_dialog("settings_dialog");
                     }
                 });
             });
         });
 
+    if lang_changed {
+        app.sync_tray();
+    }
     if changed {
         app.worker.send(WorkerCommand::SaveSettings {
             settings: app.settings.clone(),
@@ -2318,7 +2710,7 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let w = dialog_width(ui, 580.0);
     ui.dialog("restore_dialog")
-        .title("恢复备份")
+        .title(tr("恢复备份", "Restore Backup"))
         .children(|ui| {
             ui.column().w(w).gap(10).children(|ui| {
                 match app.restore_preview.as_ref() {
@@ -2331,15 +2723,23 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         current_text,
                         current_path_entries,
                     }) => {
-                        ui.text(format!(
-                            "恢复「{}」修改前的内容（v{}，仅修改编辑态，当前生效环境不变）",
-                            profile_name, backup_revision
-                        ))
-                        .muted();
+                        let subtitle = if is_en() {
+                            format!(
+                                "Restore previous content of \"{}\" (v{}; updates draft only, active environment unchanged)",
+                                profile_name, backup_revision
+                            )
+                        } else {
+                            format!(
+                                "恢复「{}」修改前的内容（v{}，仅修改编辑态，当前生效环境不变）",
+                                profile_name, backup_revision
+                            )
+                        };
+                        ui.text(subtitle).muted();
 
                         let identical = backup_text == current_text
                             && backup_path_entries == current_path_entries;
 
+                        let empty_lbl = tr("（空）", "(empty)");
                         // Side-by-side 2-column comparison matching prototype .se-compare-grid
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.column()
@@ -2350,9 +2750,9 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .border(1, theme.border)
                                 .bg(theme.surface)
                                 .children(|ui| {
-                                    ui.text("当前内容").muted();
+                                    ui.text(tr("当前内容", "Current Content")).muted();
                                     let cur_disp = if current_text.is_empty() {
-                                        "（空）".to_string()
+                                        empty_lbl.to_string()
                                     } else {
                                         current_text.clone()
                                     };
@@ -2366,9 +2766,10 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .border(1, theme.border)
                                 .bg(theme.surface)
                                 .children(|ui| {
-                                    ui.text("将恢复的备份内容").muted();
+                                    ui.text(tr("将恢复的备份内容", "Backup Content to Restore"))
+                                        .muted();
                                     let bak_disp = if backup_text.is_empty() {
-                                        "（空）".to_string()
+                                        empty_lbl.to_string()
                                     } else {
                                         backup_text.clone()
                                     };
@@ -2378,11 +2779,11 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.spacer();
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr("取消", "Cancel")).clicked() {
                                 close_it = true;
                             }
                             if ui
-                                .button("确认恢复")
+                                .button(tr("确认恢复", "Confirm Restore"))
                                 .primary()
                                 .disabled(identical)
                                 .clicked()
@@ -2398,19 +2799,35 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         });
                     }
                     Some(RestorePreviewData::EnvSnapshot { description, plan }) => {
-                        ui.text(format!(
-                            "恢复「{}」· {}",
-                            description,
-                            if plan.diffs.is_empty() {
-                                "变量值无变化".to_string()
-                            } else {
-                                format!("{} 项用户级变更", plan.diffs.len())
-                            }
-                        ))
-                        .muted();
+                        let subtitle = if is_en() {
+                            format!(
+                                "Restore \"{}\" · {}",
+                                description,
+                                if plan.diffs.is_empty() {
+                                    "No changes".to_string()
+                                } else {
+                                    format!("{} user change(s)", plan.diffs.len())
+                                }
+                            )
+                        } else {
+                            format!(
+                                "恢复「{}」· {}",
+                                description,
+                                if plan.diffs.is_empty() {
+                                    "变量值无变化".to_string()
+                                } else {
+                                    format!("{} 项用户级变更", plan.diffs.len())
+                                }
+                            )
+                        };
+                        ui.text(subtitle).muted();
 
                         if plan.diffs.is_empty() {
-                            ui.text("当前用户级环境变量与该备份完全一致。").muted();
+                            ui.text(tr(
+                                "当前用户级环境变量与该备份完全一致。",
+                                "Current user environment variables already match this backup.",
+                            ))
+                            .muted();
                         } else {
                             // 3-column diff table matching prototype lines 2492-2522
                             ui.column()
@@ -2426,13 +2843,13 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         .bg(theme.surface)
                                         .children(|ui| {
                                             ui.column().w(140).children(|ui| {
-                                                ui.text("变量名").muted();
+                                                ui.text(tr("变量名", "Name")).muted();
                                             });
                                             ui.column().w_fill().children(|ui| {
-                                                ui.text("当前值").muted();
+                                                ui.text(tr("当前值", "Current")).muted();
                                             });
                                             ui.column().w_fill().children(|ui| {
-                                                ui.text("恢复后").muted();
+                                                ui.text(tr("恢复后", "After Restore")).muted();
                                             });
                                         });
                                     for d in &plan.diffs {
@@ -2466,19 +2883,24 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         }
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.spacer();
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr("取消", "Cancel")).clicked() {
                                 close_it = true;
                             }
                             if ui
-                                .button("确认恢复")
+                                .button(tr("确认恢复", "Confirm Restore"))
                                 .primary()
                                 .disabled(!plan.blocked_reasons.is_empty() || plan.diffs.is_empty())
                                 .clicked()
                             {
+                                let summary = if is_en() {
+                                    format!("Restore environment from backup: {}", description)
+                                } else {
+                                    format!("从备份恢复环境：{}", description)
+                                };
                                 confirm_action = Some(WorkerCommand::ExecutePlan {
                                     plan: plan.clone(),
                                     kind: HistoryActionKind::EnvRestore,
-                                    summary: format!("从备份恢复环境：{}", description),
+                                    summary,
                                 });
                                 close_it = true;
                             }
@@ -2489,19 +2911,35 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         diffs,
                         values,
                     }) => {
-                        ui.text(format!(
-                            "恢复系统级备份「{}」· {}（需管理员权限）",
-                            description,
-                            if diffs.is_empty() {
-                                "变量值无变化".to_string()
-                            } else {
-                                format!("{} 项系统级变更", diffs.len())
-                            }
-                        ))
-                        .muted();
+                        let subtitle = if is_en() {
+                            format!(
+                                "Restore system backup \"{}\" · {} (requires Administrator)",
+                                description,
+                                if diffs.is_empty() {
+                                    "No changes".to_string()
+                                } else {
+                                    format!("{} system change(s)", diffs.len())
+                                }
+                            )
+                        } else {
+                            format!(
+                                "恢复系统级备份「{}」· {}（需管理员权限）",
+                                description,
+                                if diffs.is_empty() {
+                                    "变量值无变化".to_string()
+                                } else {
+                                    format!("{} 项系统级变更", diffs.len())
+                                }
+                            )
+                        };
+                        ui.text(subtitle).muted();
 
                         if diffs.is_empty() {
-                            ui.text("当前系统级环境变量与该备份完全一致。").muted();
+                            ui.text(tr(
+                                "当前系统级环境变量与该备份完全一致。",
+                                "Current system environment variables already match this backup.",
+                            ))
+                            .muted();
                         } else {
                             ui.scroll()
                                 .w_fill()
@@ -2518,13 +2956,14 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                             .bg(theme.surface)
                                             .children(|ui| {
                                                 ui.column().w(140).children(|ui| {
-                                                    ui.text("变量名").muted();
+                                                    ui.text(tr("变量名", "Name")).muted();
                                                 });
                                                 ui.column().w_fill().min_w(0).children(|ui| {
-                                                    ui.text("当前系统值").muted();
+                                                    ui.text(tr("当前系统值", "Current System"))
+                                                        .muted();
                                                 });
                                                 ui.column().w_fill().min_w(0).children(|ui| {
-                                                    ui.text("恢复后").muted();
+                                                    ui.text(tr("恢复后", "After Restore")).muted();
                                                 });
                                             });
                                         for d in diffs {
@@ -2559,11 +2998,11 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         }
                         ui.row().w_fill().gap(8).children(|ui| {
                             ui.spacer();
-                            if ui.button("取消").clicked() {
+                            if ui.button(tr("取消", "Cancel")).clicked() {
                                 close_it = true;
                             }
                             if ui
-                                .button("确认恢复系统变量")
+                                .button(tr("确认恢复系统变量", "Confirm System Restore"))
                                 .primary()
                                 .disabled(diffs.is_empty())
                                 .clicked()
@@ -2578,7 +3017,8 @@ pub fn render_restore_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         });
                     }
                     None => {
-                        ui.text("无可恢复的备份数据。").muted();
+                        ui.text(tr("无可恢复的备份数据。", "No restorable backup data."))
+                            .muted();
                     }
                 }
             });
@@ -2605,7 +3045,7 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let w = dialog_width(ui, 540.0);
     ui.dialog("export_dialog")
-        .title("导出环境配置（可选择 Key）")
+        .title(tr("导出环境配置（可选择 Key）", "Export Environment Config"))
         .children(|ui| {
             let total = app.export_state.items.len()
                 + usize::from(!app.export_state.path_entries.is_empty());
@@ -2615,25 +3055,35 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 );
 
             ui.column().w(w).gap(10).children(|ui| {
-                ui.text(format!(
-                    "来源：{} · 请勾选要导出的环境变量 Key",
-                    app.export_state.source_name
-                ))
-                .muted();
+                let src_line = if is_en() {
+                    format!(
+                        "Source: {} · Select variable keys to export",
+                        app.export_state.source_name
+                    )
+                } else {
+                    format!(
+                        "来源：{} · 请勾选要导出的环境变量 Key",
+                        app.export_state.source_name
+                    )
+                };
+                ui.text(src_line).muted();
 
                 ui.row().w_fill().center().gap(8).children(|ui| {
-                    ui.text("导出格式").muted();
+                    ui.text(tr("导出格式", "Format")).muted();
                     ui.select(
                         &mut app.export_state.format,
                         &[
-                            (ExportFormat::Env, ".env 文本格式"),
-                            (ExportFormat::Json, ".json 结构化格式"),
+                            (ExportFormat::Env, tr(".env 文本格式", ".env Text Format")),
+                            (
+                                ExportFormat::Json,
+                                tr(".json 结构化格式", ".json Structured Format"),
+                            ),
                         ],
                     )
                     .w(180)
                     .small();
                     ui.spacer();
-                    if ui.button("全选").small().ghost().clicked() {
+                    if ui.button(tr("全选", "All")).small().ghost().clicked() {
                         for item in &mut app.export_state.items {
                             item.selected = true;
                         }
@@ -2641,14 +3091,18 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             app.export_state.include_path = true;
                         }
                     }
-                    if ui.button("全不选").small().ghost().clicked() {
+                    if ui.button(tr("全不选", "None")).small().ghost().clicked() {
                         for item in &mut app.export_state.items {
                             item.selected = false;
                         }
                         app.export_state.include_path = false;
                     }
-                    ui.text(format!("已选 {} / {} 项", selected_count, total))
-                        .muted();
+                    let sel_txt = if is_en() {
+                        format!("Selected {} / {}", selected_count, total)
+                    } else {
+                        format!("已选 {} / {} 项", selected_count, total)
+                    };
+                    ui.text(sel_txt).muted();
                 });
 
                 // Scrollable checkbox list of keys
@@ -2671,7 +3125,11 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         format!("{} = {}", key, preview)
                                     }
                                     VarAction::Unset { key } => {
-                                        format!("{} （移除用户值）", key)
+                                        if is_en() {
+                                            format!("{} (unset user value)", key)
+                                        } else {
+                                            format!("{} （移除用户值）", key)
+                                        }
                                     }
                                 };
                                 ui.key(("exp_item", idx), |ui| {
@@ -2679,10 +3137,17 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 });
                             }
                             if !app.export_state.path_entries.is_empty() {
-                                let p_label = format!(
-                                    "PATH（前置 {} 个目录）",
-                                    app.export_state.path_entries.len()
-                                );
+                                let p_label = if is_en() {
+                                    format!(
+                                        "PATH ({} prepend dir(s))",
+                                        app.export_state.path_entries.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "PATH（前置 {} 个目录）",
+                                        app.export_state.path_entries.len()
+                                    )
+                                };
                                 ui.checkbox(&mut app.export_state.include_path, p_label);
                             }
                         });
@@ -2690,11 +3155,11 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.spacer();
-                    if ui.button("取消").clicked() {
+                    if ui.button(tr("取消", "Cancel")).clicked() {
                         ui.close_dialog("export_dialog");
                     }
                     if ui
-                        .button("导出到文件…")
+                        .button(tr("导出到文件…", "Export to File…"))
                         .icon(IconName::Upload)
                         .primary()
                         .disabled(selected_count == 0)
@@ -2709,14 +3174,14 @@ pub fn render_export_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     if trigger_save_dialog {
         let (ext, filter_name) = match app.export_state.format {
-            ExportFormat::Env => ("env", "Env 配置文件"),
-            ExportFormat::Json => ("json", "JSON 配置文件"),
+            ExportFormat::Env => ("env", tr("Env 配置文件", "Env Config File")),
+            ExportFormat::Json => ("json", tr("JSON 配置文件", "JSON Config File")),
         };
         let default_name = format!("{}.{}", app.export_state.source_name, ext);
         ui.show_file_dialog(
             "export_config_file",
             FileDialog::save_file()
-                .title("保存导出的环境配置")
+                .title(tr("保存导出的环境配置", "Save Exported Environment Config"))
                 .file_name(default_name)
                 .filter(filter_name, &[ext]),
         );
@@ -2741,7 +3206,7 @@ pub fn render_import_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let w = dialog_width(ui, 560.0);
     ui.dialog("import_dialog")
-        .title("导入环境配置（可选择 Key）")
+        .title(tr("导入环境配置（可选择 Key）", "Import Environment Config"))
         .children(|ui| {
             let total = app.import_state.items.len()
                 + usize::from(!app.import_state.path_entries.is_empty());
@@ -2751,33 +3216,46 @@ pub fn render_import_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 );
 
             ui.column().w(w).gap(10).children(|ui| {
-                ui.text(format!(
-                    "文件：{} · 勾选要导入的环境变量 Key",
-                    app.import_state.file_label
-                ))
-                .muted();
+                let file_line = if is_en() {
+                    format!(
+                        "File: {} · Select variable keys to import",
+                        app.import_state.file_label
+                    )
+                } else {
+                    format!(
+                        "文件：{} · 勾选要导入的环境变量 Key",
+                        app.import_state.file_label
+                    )
+                };
+                ui.text(file_line).muted();
 
                 ui.row().w_fill().center().gap(8).children(|ui| {
-                    ui.text("导入方式").muted();
+                    ui.text(tr("导入方式", "Import Mode")).muted();
                     ui.select(
                         &mut app.import_state.target_mode,
                         &[
-                            (ImportTargetMode::MergeCurrent, "合并到当前方案"),
-                            (ImportTargetMode::CreateNew, "作为新方案导入"),
+                            (
+                                ImportTargetMode::MergeCurrent,
+                                tr("合并到当前方案", "Merge into Current Profile"),
+                            ),
+                            (
+                                ImportTargetMode::CreateNew,
+                                tr("作为新方案导入", "Import as New Profile"),
+                            ),
                         ],
                     )
                     .w(170)
                     .small();
                     if app.import_state.target_mode == ImportTargetMode::CreateNew {
                         ui.text_input(&mut app.import_state.new_profile_name)
-                            .placeholder("新方案名称")
+                            .placeholder(tr("新方案名称", "New profile name"))
                             .w_fill()
                             .small();
                     }
                 });
 
                 ui.row().w_fill().center().gap(8).children(|ui| {
-                    if ui.button("全选").small().ghost().clicked() {
+                    if ui.button(tr("全选", "All")).small().ghost().clicked() {
                         for item in &mut app.import_state.items {
                             item.selected = true;
                         }
@@ -2785,15 +3263,19 @@ pub fn render_import_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             app.import_state.include_path = true;
                         }
                     }
-                    if ui.button("全不选").small().ghost().clicked() {
+                    if ui.button(tr("全不选", "None")).small().ghost().clicked() {
                         for item in &mut app.import_state.items {
                             item.selected = false;
                         }
                         app.import_state.include_path = false;
                     }
                     ui.spacer();
-                    ui.text(format!("已选 {} / {} 项", selected_count, total))
-                        .muted();
+                    let sel_txt = if is_en() {
+                        format!("Selected {} / {}", selected_count, total)
+                    } else {
+                        format!("已选 {} / {} 项", selected_count, total)
+                    };
+                    ui.text(sel_txt).muted();
                 });
 
                 ui.scroll()
@@ -2818,25 +3300,38 @@ pub fn render_import_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         };
                                         format!("{} = {}", key, preview)
                                     }
-                                    VarAction::Unset { key } => format!("{} （移除用户值）", key),
+                                    VarAction::Unset { key } => {
+                                        if is_en() {
+                                            format!("{} (unset user value)", key)
+                                        } else {
+                                            format!("{} （移除用户值）", key)
+                                        }
+                                    }
                                 };
                                 ui.key(("imp_item", idx), |ui| {
                                     ui.row().w_fill().center().gap(6).children(|ui| {
                                         ui.checkbox(&mut item.selected, label);
                                         ui.spacer();
                                         if exists {
-                                            ui.badge("覆盖已有").warning();
+                                            ui.badge(tr("覆盖已有", "Overwrite")).warning();
                                         } else {
-                                            ui.badge("新增").success();
+                                            ui.badge(tr("新增", "Add")).success();
                                         }
                                     });
                                 });
                             }
                             if !app.import_state.path_entries.is_empty() {
-                                let p_label = format!(
-                                    "PATH（{} 个目录）",
-                                    app.import_state.path_entries.len()
-                                );
+                                let p_label = if is_en() {
+                                    format!(
+                                        "PATH ({} dir(s))",
+                                        app.import_state.path_entries.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "PATH（{} 个目录）",
+                                        app.import_state.path_entries.len()
+                                    )
+                                };
                                 ui.checkbox(&mut app.import_state.include_path, p_label);
                             }
                         });
@@ -2848,11 +3343,11 @@ pub fn render_import_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.spacer();
-                    if ui.button("取消").clicked() {
+                    if ui.button(tr("取消", "Cancel")).clicked() {
                         ui.close_dialog("import_dialog");
                     }
                     if ui
-                        .button("确认导入")
+                        .button(tr("确认导入", "Confirm Import"))
                         .icon(IconName::Download)
                         .primary()
                         .disabled(selected_count == 0)
@@ -2878,10 +3373,10 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let w = dialog_width(ui, 580.0);
     ui.dialog("value_detail_dialog")
-        .title("变量完整值")
+        .title(tr("变量完整值", "Full Variable Value"))
         .children(|ui| {
             let Some(detail) = app.value_detail.clone() else {
-                ui.text("无内容").muted();
+                ui.text(tr("无内容", "Empty")).muted();
                 return;
             };
             let can_edit = !matches!(detail.origin, ValueDetailOrigin::EffectiveReadOnly);
@@ -2891,23 +3386,29 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     ui.text(&detail.key).mono().truncate().selectable();
                     match detail.origin {
                         ValueDetailOrigin::EffectiveReadOnly => {
-                            ui.badge("当前生效 · 只读");
+                            ui.badge(tr("当前生效 · 只读", "Effective · Read-Only"));
                         }
                         ValueDetailOrigin::DirectEnv { scope, .. } => {
                             if scope == EnvScope::System {
-                                ui.badge("系统级").warning();
+                                ui.badge(tr("系统级", "System")).warning();
                             } else {
-                                ui.badge("用户级").primary();
+                                ui.badge(tr("用户级", "User")).primary();
                             }
                         }
                         ValueDetailOrigin::ProfileVar => {
-                            ui.badge("方案变量").primary();
+                            ui.badge(tr("方案变量", "Profile Variable")).primary();
                         }
                     }
                     ui.spacer();
-                    ui.text(format!("{} 字符", detail.value.chars().count())).muted();
+                    let char_cnt = if is_en() {
+                        format!("{} chars", detail.value.chars().count())
+                    } else {
+                        format!("{} 字符", detail.value.chars().count())
+                    };
+                    ui.text(char_cnt).muted();
                 });
 
+                let empty_entry = tr("（空条目）", "(empty entry)");
                 ui.scroll()
                     .w_fill()
                     .h(300)
@@ -2922,7 +3423,7 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         "{}. {}",
                                         i + 1,
                                         if seg.is_empty() {
-                                            "（空条目）"
+                                            empty_entry
                                         } else {
                                             seg.as_str()
                                         }
@@ -2940,12 +3441,16 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.spacer();
                     if can_edit {
-                        if ui.button("编辑此变量").icon(IconName::Edit).clicked() {
+                        if ui
+                            .button(tr("编辑此变量", "Edit Variable"))
+                            .icon(IconName::Edit)
+                            .clicked()
+                        {
                             trigger_edit = Some(detail.clone());
                             ui.close_dialog("value_detail_dialog");
                         }
                     }
-                    if ui.button("关闭").primary().clicked() {
+                    if ui.button(tr("关闭", "Close")).primary().clicked() {
                         ui.close_dialog("value_detail_dialog");
                     }
                 });
@@ -2997,10 +3502,13 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let w = dialog_width(ui, 620.0);
     ui.dialog("backup_view_dialog")
-        .title("历史备份原始内容（已后量子解密）")
+        .title(tr(
+            "历史备份原始内容（已后量子解密）",
+            "Backup Snapshot Contents (PQC Decrypted)",
+        ))
         .children(|ui| {
             let Some(inspect) = app.backup_inspect.clone() else {
-                ui.text("无备份内容").muted();
+                ui.text(tr("无备份内容", "No backup content")).muted();
                 return;
             };
 
@@ -3024,11 +3532,12 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     ..
                                 } => {
                                     ui.row().gap(6).center().children(|ui| {
-                                        ui.badge("方案内容备份").primary();
+                                        ui.badge(tr("方案内容备份", "Profile Content Backup"))
+                                            .primary();
                                         ui.text(format!("{} · v{}", profile_name, revision));
                                     });
                                     ui.text(if raw_text.is_empty() {
-                                        "（空文本）"
+                                        tr("（空文本）", "(empty)")
                                     } else {
                                         raw_text.as_str()
                                     })
@@ -3036,7 +3545,8 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     .w_fill()
                                     .selectable();
                                     if !path_entries.is_empty() {
-                                        ui.text("Path 前置目录：").muted();
+                                        ui.text(tr("Path 前置目录：", "Path Prepend Entries:"))
+                                            .muted();
                                         for seg in path_entries {
                                             ui.text(seg).mono().w_fill().selectable();
                                         }
@@ -3048,8 +3558,17 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     ..
                                 } => {
                                     ui.row().gap(6).center().children(|ui| {
-                                        ui.badge("用户级环境快照 (HKCU)").primary();
-                                        ui.text(format!("共 {} 项", values.len())).muted();
+                                        ui.badge(tr(
+                                            "用户级环境快照 (HKCU)",
+                                            "User Env Snapshot (HKCU)",
+                                        ))
+                                        .primary();
+                                        let total_txt = if is_en() {
+                                            format!("{} item(s)", values.len())
+                                        } else {
+                                            format!("共 {} 项", values.len())
+                                        };
+                                        ui.text(total_txt).muted();
                                     });
                                     ui.text(description).muted().w_fill();
                                     render_backup_kv_list(ui, values, theme.border);
@@ -3059,8 +3578,17 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     values,
                                 } => {
                                     ui.row().gap(6).center().children(|ui| {
-                                        ui.badge("系统级环境快照 (HKLM)").warning();
-                                        ui.text(format!("共 {} 项", values.len())).muted();
+                                        ui.badge(tr(
+                                            "系统级环境快照 (HKLM)",
+                                            "System Env Snapshot (HKLM)",
+                                        ))
+                                        .warning();
+                                        let total_txt = if is_en() {
+                                            format!("{} item(s)", values.len())
+                                        } else {
+                                            format!("共 {} 项", values.len())
+                                        };
+                                        ui.text(total_txt).muted();
                                     });
                                     ui.text(description).muted().w_fill();
                                     render_backup_kv_list(ui, values, theme.border);
@@ -3071,7 +3599,7 @@ pub fn render_backup_view_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
-                    if ui.button("关闭").primary().clicked() {
+                    if ui.button(tr("关闭", "Close")).primary().clicked() {
                         ui.close_dialog("backup_view_dialog");
                     }
                 });
@@ -3085,9 +3613,11 @@ fn render_backup_kv_list(
     border_col: cpui::Color,
 ) {
     if values.is_empty() {
-        ui.text("（快照中无变量记录）").muted();
+        ui.text(tr("（快照中无变量记录）", "(No variables in snapshot)"))
+            .muted();
         return;
     }
+    let empty_entry = tr("（空条目）", "(empty entry)");
     for (norm, val) in values {
         let (key_name, missing, raw_str) = match val {
             BaselineValue::Present(v) => (
@@ -3095,7 +3625,11 @@ fn render_backup_kv_list(
                 false,
                 v.decode_string().unwrap_or_else(|| v.display_value()),
             ),
-            BaselineValue::Missing => (norm.clone(), true, "（原不存在）".to_string()),
+            BaselineValue::Missing => (
+                norm.clone(),
+                true,
+                tr("（原不存在）", "(previously unset)").to_string(),
+            ),
         };
         ui.column()
             .w_fill()
@@ -3108,14 +3642,14 @@ fn render_backup_kv_list(
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.text(&key_name).mono().truncate().selectable();
                     if missing {
-                        ui.badge("未设置");
+                        ui.badge(tr("未设置", "Unset"));
                     }
                 });
                 if key_name.eq_ignore_ascii_case("PATH") && !matches!(val, BaselineValue::Missing)
                 {
                     for seg in split_path_raw(&raw_str) {
                         ui.text(if seg.is_empty() {
-                            "（空条目）"
+                            empty_entry
                         } else {
                             seg.as_str()
                         })
@@ -3134,7 +3668,11 @@ fn render_backup_kv_list(
 pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
     let is_edit = app.var_form.editing_original_key.is_some();
-    let title = if is_edit { "编辑变量" } else { "新增变量" };
+    let title = if is_edit {
+        tr("编辑变量", "Edit Variable")
+    } else {
+        tr("新增变量", "Add Variable")
+    };
     let w = dialog_width(ui, 480.0);
 
     ui.dialog("var_form_dialog")
@@ -3147,7 +3685,7 @@ pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
             ui.column().w(w).gap(10).children(|ui| {
                 ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("变量名").muted();
+                    ui.text(tr("变量名", "Variable Name")).muted();
                     ui.text_input(&mut app.var_form.key)
                         .placeholder("APP_MODE")
                         .w_fill();
@@ -3156,7 +3694,7 @@ pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 let over_limit = val_len > crate::core::path::MAX_ENV_VALUE_LEN;
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.row().w_fill().items_center().children(|ui| {
-                        ui.text("变量值").muted();
+                        ui.text(tr("变量值", "Value")).muted();
                         ui.spacer();
                         let counter = ui.text(format!("{} / 8,191", val_len)).text_sm();
                         if over_limit {
@@ -3177,7 +3715,11 @@ pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(&err).text_color(theme.danger).w_fill();
                         if show_path_link {
-                            if ui.button("打开 Path 编辑器").small().clicked() {
+                            if ui
+                                .button(tr("打开 Path 编辑器", "Open Path Editor"))
+                                .small()
+                                .clicked()
+                            {
                                 open_path = true;
                             }
                         }
@@ -3186,16 +3728,21 @@ pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
                 ui.row().w_fill().gap(8).children(|ui| {
                     if is_edit {
-                        if ui.button("删除变量").danger().small().clicked() {
+                        if ui
+                            .button(tr("删除变量", "Delete"))
+                            .danger()
+                            .small()
+                            .clicked()
+                        {
                             do_delete = true;
                         }
                     }
                     ui.spacer();
-                    if ui.button("取消").small().clicked() {
+                    if ui.button(tr("取消", "Cancel")).small().clicked() {
                         do_cancel = true;
                     }
                     if ui
-                        .button("保存变量")
+                        .button(tr("保存变量", "Save Variable"))
                         .primary()
                         .small()
                         .disabled(over_limit)
@@ -3229,11 +3776,19 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
     let is_edit = app.direct_env_form.original_key.is_some();
     let scope_label = app.direct_env_form.scope.label();
-    let title = format!(
-        "{}{}变量",
-        if is_edit { "编辑" } else { "新增" },
-        scope_label
-    );
+    let title = if is_en() {
+        format!(
+            "{} {} Variable",
+            if is_edit { "Edit" } else { "Add" },
+            scope_label
+        )
+    } else {
+        format!(
+            "{}{}变量",
+            if is_edit { "编辑" } else { "新增" },
+            scope_label
+        )
+    };
     let w = dialog_width(ui, 520.0);
 
     ui.dialog("direct_env_dialog")
@@ -3247,16 +3802,16 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             ui.column().w(w).gap(10).children(|ui| {
                 ui.row().w_fill().items_center().gap(6).children(|ui| {
                     if app.direct_env_form.scope == EnvScope::System {
-                        ui.badge("系统级 (HKLM)").warning();
+                        ui.badge(tr("系统级 (HKLM)", "System (HKLM)")).warning();
                     } else {
-                        ui.badge("用户级 (HKCU)").primary();
+                        ui.badge(tr("用户级 (HKCU)", "User (HKCU)")).primary();
                     }
                 });
 
                 ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("变量名").muted();
+                    ui.text(tr("变量名", "Variable Name")).muted();
                     ui.text_input(&mut app.direct_env_form.key)
-                        .placeholder("例如：JAVA_HOME")
+                        .placeholder(tr("例如：JAVA_HOME", "e.g., JAVA_HOME"))
                         .w_fill();
                 });
 
@@ -3278,9 +3833,13 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.row().w_fill().items_center().children(|ui| {
                         if is_path {
-                            ui.text("变量值（每行一个目录，保存时以分号合并）").muted();
+                            ui.text(tr(
+                                "变量值（每行一个目录，保存时以分号合并）",
+                                "Value (one directory per line; joined with `;` on save)",
+                            ))
+                            .muted();
                         } else {
-                            ui.text("变量值").muted();
+                            ui.text(tr("变量值", "Value")).muted();
                         }
                         ui.spacer();
                         let counter = ui.text(format!("{} / 8,191", effective_len)).text_sm();
@@ -3297,7 +3856,7 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     } else {
                         ui.textarea(&mut app.direct_env_form.value)
                             .multiline(4)
-                            .placeholder("输入变量值")
+                            .placeholder(tr("输入变量值", "Enter value"))
                             .w_fill();
                     }
                 });
@@ -3309,7 +3868,7 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.row().w_fill().gap(8).children(|ui| {
                     if is_edit {
                         if ui
-                            .button("删除变量")
+                            .button(tr("删除变量", "Delete"))
                             .icon(IconName::Trash)
                             .danger()
                             .small()
@@ -3319,11 +3878,16 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         }
                     }
                     ui.spacer();
-                    if ui.button("取消").small().clicked() {
+                    if ui.button(tr("取消", "Cancel")).small().clicked() {
                         do_cancel = true;
                     }
+                    let save_lbl = if is_en() {
+                        format!("Save to {}", scope_label)
+                    } else {
+                        format!("保存并写入{}", scope_label)
+                    };
                     if ui
-                        .button(format!("保存并写入{}", scope_label))
+                        .button(save_lbl)
                         .primary()
                         .small()
                         .disabled(over_limit)
@@ -3367,7 +3931,7 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let w = dialog_width(ui, 460.0);
 
     ui.dialog("about_dialog")
-        .title("关于 SwitchEnv")
+        .title(tr("关于 SwitchEnv", "About SwitchEnv"))
         .children(|ui| {
             let mut do_recheck = false;
             let mut open_target: Option<String> = None;
@@ -3386,10 +3950,14 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .bg(theme.surface)
                     .children(|ui| {
                         ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.text("当前版本").muted();
+                            ui.text(tr("当前版本", "Current Version")).muted();
                             ui.text(&current_ver).mono();
                             if ui
-                                .button(if is_checking { "检查中…" } else { "重新检查" })
+                                .button(if is_checking {
+                                    tr("检查中…", "Checking…")
+                                } else {
+                                    tr("重新检查", "Check Again")
+                                })
                                 .small()
                                 .ghost()
                                 .disabled(is_checking)
@@ -3399,12 +3967,16 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             }
                         });
                         ui.row().w_fill().items_center().gap(8).children(|ui| {
-                            ui.text("最新稳定版本").muted();
+                            ui.text(tr("最新稳定版本", "Latest Release")).muted();
                             let latest_text = match &app.update_state {
                                 crate::ui::UpdateCheckState::Idle => "--".to_string(),
-                                crate::ui::UpdateCheckState::Checking => "检查中…".to_string(),
+                                crate::ui::UpdateCheckState::Checking => {
+                                    tr("检查中…", "Checking…").to_string()
+                                }
                                 crate::ui::UpdateCheckState::Loaded(info) => info.tag_name.clone(),
-                                crate::ui::UpdateCheckState::Failed(_) => "获取失败".to_string(),
+                                crate::ui::UpdateCheckState::Failed(_) => {
+                                    tr("获取失败", "Failed").to_string()
+                                }
                             };
                             ui.text(latest_text).mono();
                         });
@@ -3415,9 +3987,14 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     crate::ui::UpdateCheckState::Loaded(info) => info.html_url.clone(),
                     _ => RELEASES_URL.to_string(),
                 };
+                let gh_btn = if is_en() {
+                    format!("GitHub Releases · {}", REPO)
+                } else {
+                    format!("GitHub 发布页面 · {}", REPO)
+                };
                 ui.row().w_fill().items_center().children(|ui| {
                     if ui
-                        .button(format!("GitHub 发布页面 · {}", REPO))
+                        .button(gh_btn)
                         .icon(IconName::ExternalLink)
                         .ghost()
                         .clicked()
@@ -3429,10 +4006,18 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 // Update status description
                 match &app.update_state {
                     crate::ui::UpdateCheckState::Idle => {
-                        ui.text("点击「重新检查」获取最新稳定版本信息。").muted();
+                        ui.text(tr(
+                            "点击「重新检查」获取最新稳定版本信息。",
+                            "Click \"Check Again\" to check for the latest release.",
+                        ))
+                        .muted();
                     }
                     crate::ui::UpdateCheckState::Checking => {
-                        ui.text("正在检查 GitHub 最新稳定版本…").muted();
+                        ui.text(tr(
+                            "正在检查 GitHub 最新稳定版本…",
+                            "Checking GitHub for the latest release…",
+                        ))
+                        .muted();
                     }
                     crate::ui::UpdateCheckState::Loaded(info) => {
                         let has_newer = match (
@@ -3443,13 +4028,23 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             _ => info.tag_name != current_ver,
                         };
                         if has_newer {
-                            ui.text(format!(
-                                "发现新版本 {}，可点击下方按钮下载更新",
-                                info.tag_name
-                            ))
-                            .text_color(theme.accent);
+                            let newer_txt = if is_en() {
+                                format!(
+                                    "New version {} available. Click below to download.",
+                                    info.tag_name
+                                )
+                            } else {
+                                format!(
+                                    "发现新版本 {}，可点击下方按钮下载更新",
+                                    info.tag_name
+                                )
+                            };
+                            ui.text(newer_txt).text_color(theme.accent);
                         } else {
-                            ui.text("当前已是最新版本，可重新下载安装包");
+                            ui.text(tr(
+                                "当前已是最新版本，可重新下载安装包",
+                                "You are up to date. You can also re-download the installer below.",
+                            ));
                         }
                     }
                     crate::ui::UpdateCheckState::Failed(err) => {
@@ -3471,10 +4066,13 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 };
 
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if ui.button("下载安装包").clicked() {
+                    if ui.button(tr("下载安装包", "Download Installer")).clicked() {
                         open_target = Some(installer_url);
                     }
-                    if ui.button("下载便携 ZIP").clicked() {
+                    if ui
+                        .button(tr("下载便携 ZIP", "Download Portable ZIP"))
+                        .clicked()
+                    {
                         open_target = Some(portable_url);
                     }
                 });
@@ -3482,7 +4080,7 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 // Footer close button
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
-                    if ui.button("关闭").clicked() {
+                    if ui.button(tr("关闭", "Close")).clicked() {
                         do_close = true;
                     }
                 });

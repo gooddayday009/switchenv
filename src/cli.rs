@@ -2,11 +2,10 @@ use crate::core::engine::{
     detect_conflicts, execute_plan, plan_apply_profile, plan_deactivate,
     resolve_conflicts_deactivate_keep_external, BroadcastResult, EnvStore, PlanResult, StateStore,
 };
-use crate::core::model::{
-    AppliedState, ConflictItem, DiffItem, HistoryActionKind, Profile, VarAction,
-};
+use crate::core::model::{AppliedState, ConflictItem, DiffItem, HistoryActionKind, Profile};
 use crate::core::parser::parse_profile_text_with_path;
 use crate::core::path::PathInspector;
+use crate::i18n::{is_en, set_language, tr};
 use crate::storage::Storage;
 use serde::Serialize;
 
@@ -52,7 +51,14 @@ impl CliOutput {
                 stderr: String::new(),
                 exit_code: code,
             },
-            Err(e) => Self::err(exit_code::ERROR, format!("JSON 序列化失败：{}\n", e)),
+            Err(e) => Self::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("JSON serialization failed: {}\n", e)
+                } else {
+                    format!("JSON 序列化失败：{}\n", e)
+                },
+            ),
         }
     }
 }
@@ -65,10 +71,6 @@ enum Command {
         json: bool,
     },
     Status {
-        json: bool,
-    },
-    Show {
-        target: Option<String>,
         json: bool,
     },
     Switch {
@@ -101,7 +103,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--dry-run" | "-n" => dry_run = true,
             "--keep-external" => keep_external = true,
             s if s.starts_with('-') => {
-                return Err(format!("未知参数：{}\n使用 --help 查看帮助。", s));
+                return Err(if is_en() {
+                    format!("Unknown option: {}\nRun with --help for usage.", s)
+                } else {
+                    format!("未知参数：{}\n使用 --help 查看帮助。", s)
+                });
             }
             _ => positional.push(arg.clone()),
         }
@@ -119,40 +125,58 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         "version" => Ok(Command::Version),
         "list" | "ls" => {
             if !rest.is_empty() {
-                return Err(format!("list 不接受额外参数：{}", rest.join(" ")));
+                return Err(if is_en() {
+                    format!("list does not accept extra arguments: {}", rest.join(" "))
+                } else {
+                    format!("list 不接受额外参数：{}", rest.join(" "))
+                });
             }
             if dry_run || keep_external {
-                return Err("list 不支持 --dry-run 或 --keep-external 参数".to_string());
+                return Err(tr(
+                    "list 不支持 --dry-run 或 --keep-external 参数",
+                    "list does not support --dry-run or --keep-external",
+                )
+                .to_string());
             }
             Ok(Command::List { json })
         }
         "status" | "current" => {
             if !rest.is_empty() {
-                return Err(format!("status 不接受额外参数：{}", rest.join(" ")));
+                return Err(if is_en() {
+                    format!("status does not accept extra arguments: {}", rest.join(" "))
+                } else {
+                    format!("status 不接受额外参数：{}", rest.join(" "))
+                });
             }
             if dry_run || keep_external {
-                return Err("status 不支持 --dry-run 或 --keep-external 参数".to_string());
+                return Err(tr(
+                    "status 不支持 --dry-run 或 --keep-external 参数",
+                    "status does not support --dry-run or --keep-external",
+                )
+                .to_string());
             }
             Ok(Command::Status { json })
         }
-        "show" | "info" => {
-            if rest.len() > 1 {
-                return Err("show 最多接受一个方案名称或 ID 参数".to_string());
-            }
-            if dry_run || keep_external {
-                return Err("show 不支持 --dry-run 或 --keep-external 参数".to_string());
-            }
-            Ok(Command::Show {
-                target: rest.first().cloned(),
-                json,
-            })
-        }
         "switch" | "use" | "apply" => {
             if rest.len() != 1 {
-                return Err(format!("{} 需要指定一个方案名称或 ID，例如：switchenv-cli {} \"开发环境\"", sub, sub));
+                return Err(if is_en() {
+                    format!(
+                        "{} requires a profile name or ID, e.g.: switchenv-cli {} \"Development\"",
+                        sub, sub
+                    )
+                } else {
+                    format!(
+                        "{} 需要指定一个方案名称或 ID，例如：switchenv-cli {} \"开发环境\"",
+                        sub, sub
+                    )
+                });
             }
             if keep_external {
-                return Err(format!("{} 不支持 --keep-external 参数", sub));
+                return Err(if is_en() {
+                    format!("{} does not support --keep-external", sub)
+                } else {
+                    format!("{} 不支持 --keep-external 参数", sub)
+                });
             }
             Ok(Command::Switch {
                 target: rest[0].clone(),
@@ -162,7 +186,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         "deactivate" | "off" | "reset" => {
             if !rest.is_empty() {
-                return Err(format!("{} 不接受位置参数：{}", sub, rest.join(" ")));
+                return Err(if is_en() {
+                    format!("{} does not accept positional arguments: {}", sub, rest.join(" "))
+                } else {
+                    format!("{} 不接受位置参数：{}", sub, rest.join(" "))
+                });
             }
             Ok(Command::Deactivate {
                 dry_run,
@@ -170,40 +198,81 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 json,
             })
         }
-        other => Err(format!("未知命令：{}\n使用 --help 查看支持的命令。", other)),
+        other => Err(if is_en() {
+            format!(
+                "Unknown command: {}\nRun with --help to see supported commands.",
+                other
+            )
+        } else {
+            format!("未知命令：{}\n使用 --help 查看支持的命令。", other)
+        }),
     }
 }
 
 pub fn help_text() -> String {
-    format!(
-        "SwitchEnv CLI v{VERSION} - Windows 环境变量方案命令行工具\n\
+    if is_en() {
+        format!(
+            "SwitchEnv CLI v{VERSION} - Windows Environment Profile Switcher\n\
+\n\
+Usage:\n\
+  switchenv-cli <command> [args] [options]\n\
+\n\
+Commands:\n\
+  list, ls                               List all profiles and active status\n\
+  status, current                        Show active profile, managed keys, and conflict keys\n\
+  switch, use, apply <name|id>           Switch to the specified profile\n\
+  deactivate, off, reset                 Deactivate current profile and restore baseline\n\
+  help                                   Show this help message\n\
+\n\
+Options:\n\
+  -n, --dry-run                          Preview key-level changes without writing\n\
+  --keep-external                        Keep externally modified variables on deactivate\n\
+  --json                                 Output result as JSON\n\
+  -h, --help                             Show help information\n\
+  -V, --version                          Show version\n\
+\n\
+Security:\n\
+  CLI output only displays variable key names and never prints variable values.\n\
+\n\
+Examples:\n\
+  switchenv-cli list\n\
+  switchenv-cli status --json\n\
+  switchenv-cli use \"Development\" --dry-run\n\
+  switchenv-cli use \"Development\"\n\
+  switchenv-cli off\n"
+        )
+    } else {
+        format!(
+            "SwitchEnv CLI v{VERSION} - Windows 环境变量方案命令行工具\n\
 \n\
 用法:\n\
   switchenv-cli <命令> [参数] [选项]\n\
 \n\
 命令:\n\
   list, ls                               列出所有环境变量方案及当前启用状态\n\
-  status, current                        查看当前启用方案、受管变量与冲突状态\n\
-  show, info [方案名|ID]                 查看指定方案（默认当前启用方案）的变量与 Path 配置\n\
+  status, current                        查看当前启用方案、受管变量名与冲突变量名\n\
   switch, use, apply <方案名|ID>         切换到指定方案\n\
   deactivate, off, reset                 停用当前方案并恢复接管前的用户环境变量\n\
   help                                   显示此帮助信息\n\
 \n\
 选项:\n\
-  -n, --dry-run                          仅预览变更差异，不写入注册表或数据库\n\
+  -n, --dry-run                          仅预览变量名级别的变更差异，不写入注册表或数据库\n\
   --keep-external                        停用时保留已被外部修改的变量，其余恢复原基线\n\
   --json                                 以 JSON 格式输出结果\n\
   -h, --help                             显示帮助信息\n\
   -V, --version                          显示版本号\n\
 \n\
+安全说明:\n\
+  命令行工具最多仅展示变量名（Key），不会输出任何变量值。\n\
+\n\
 示例:\n\
   switchenv-cli list\n\
   switchenv-cli status --json\n\
-  switchenv-cli show \"开发环境\"\n\
   switchenv-cli use \"开发环境\" --dry-run\n\
   switchenv-cli use \"开发环境\"\n\
   switchenv-cli off\n"
-    )
+        )
+    }
 }
 
 impl Command {
@@ -211,7 +280,6 @@ impl Command {
         match self {
             Command::List { json }
             | Command::Status { json }
-            | Command::Show { json, .. }
             | Command::Switch { json, .. }
             | Command::Deactivate { json, .. } => *json,
             Command::Help | Command::Version => false,
@@ -226,9 +294,26 @@ pub fn run_cli_with_deps(
     env: &dyn EnvStore,
     inspector: &dyn PathInspector,
 ) -> CliOutput {
+    // Load persisted language preference if configured.
+    let loaded_settings = storage.load_settings();
+    if let Ok(ref settings) = loaded_settings {
+        if let Some(lang) = settings.language {
+            set_language(lang);
+        }
+    }
+
     let cmd = match parse_args(args) {
         Ok(c) => c,
-        Err(msg) => return CliOutput::err(exit_code::USAGE, format!("错误：{}\n", msg)),
+        Err(msg) => {
+            return CliOutput::err(
+                exit_code::USAGE,
+                if is_en() {
+                    format!("Error: {}\n", msg)
+                } else {
+                    format!("错误：{}\n", msg)
+                },
+            )
+        }
     };
 
     match &cmd {
@@ -237,9 +322,13 @@ pub fn run_cli_with_deps(
         _ => {}
     }
 
-    match storage.load_settings() {
+    match loaded_settings {
         Ok(settings) if !settings.cli_enabled => {
-            let msg = "CLI 命令行功能未启用，请在 SwitchEnv 桌面端的「设置」中开启「启用命令行工具（switchenv-cli）」。".to_string();
+            let msg = tr(
+                "CLI 命令行功能未启用，请在 SwitchEnv 桌面端的「设置」中开启「启用命令行工具（switchenv-cli）」。",
+                "CLI is disabled. Enable \"Command-Line Tool (switchenv-cli)\" in SwitchEnv desktop Settings.",
+            )
+            .to_string();
             if cmd.wants_json() {
                 return CliOutput::with_json(
                     exit_code::CONFLICT_OR_BLOCKED,
@@ -250,11 +339,25 @@ pub fn run_cli_with_deps(
                     },
                 );
             }
-            return CliOutput::err(exit_code::CONFLICT_OR_BLOCKED, format!("错误：{}\n", msg));
+            return CliOutput::err(
+                exit_code::CONFLICT_OR_BLOCKED,
+                if is_en() {
+                    format!("Error: {}\n", msg)
+                } else {
+                    format!("错误：{}\n", msg)
+                },
+            );
         }
         Ok(_) => {}
         Err(e) => {
-            return CliOutput::err(exit_code::ERROR, format!("读取应用设置失败：{}\n", e));
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load settings: {}\n", e)
+                } else {
+                    format!("读取应用设置失败：{}\n", e)
+                },
+            );
         }
     }
 
@@ -262,7 +365,6 @@ pub fn run_cli_with_deps(
         Command::Help | Command::Version => unreachable!(),
         Command::List { json } => cmd_list(storage, env, json),
         Command::Status { json } => cmd_status(storage, env, json),
-        Command::Show { target, json } => cmd_show(storage, target.as_deref(), json),
         Command::Switch {
             target,
             dry_run,
@@ -284,7 +386,7 @@ struct CliDisabledDto {
 }
 
 // ============================================================================
-// JSON Output DTOs
+// JSON Output DTOs (Key-only: never exposes variable values)
 // ============================================================================
 
 #[derive(Serialize)]
@@ -309,21 +411,6 @@ struct ListResponseDto {
 }
 
 #[derive(Serialize)]
-struct ManagedKeyDto {
-    key: String,
-    expected: String,
-    baseline: String,
-}
-
-#[derive(Serialize)]
-struct ConflictDto {
-    key: String,
-    current: String,
-    expected: String,
-    baseline: String,
-}
-
-#[derive(Serialize)]
 struct StatusResponseDto {
     active: bool,
     profile_id: Option<String>,
@@ -332,38 +419,14 @@ struct StatusResponseDto {
     applied_at: Option<String>,
     has_pending_recovery: bool,
     pending_recovery_operation: Option<String>,
-    conflicts: Vec<ConflictDto>,
-    managed_keys: Vec<ManagedKeyDto>,
+    conflict_keys: Vec<String>,
+    managed_keys: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct VarActionDto {
-    kind: &'static str,
-    key: String,
-    value: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ShowResponseDto {
-    id: String,
-    name: String,
-    note: String,
-    revision: u64,
-    active: bool,
-    updated_at: String,
-    variables: Vec<VarActionDto>,
-    path_entries: Vec<String>,
-    parse_errors: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct DiffDto {
+struct DiffKeyDto {
     key: String,
     category: &'static str,
-    before: String,
-    after: String,
-    system_value: Option<String>,
-    note: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -375,8 +438,8 @@ struct SwitchResponseDto {
     profile_name: Option<String>,
     changed: bool,
     broadcast: Option<String>,
-    diffs: Vec<DiffDto>,
-    conflicts: Vec<ConflictDto>,
+    diffs: Vec<DiffKeyDto>,
+    conflict_keys: Vec<String>,
     blocked_reasons: Vec<String>,
     message: String,
 }
@@ -407,23 +470,10 @@ fn summarize_profile_counts(profile: &Profile) -> (usize, usize) {
     }
 }
 
-fn conflict_to_dto(c: &ConflictItem) -> ConflictDto {
-    ConflictDto {
-        key: c.key.clone(),
-        current: c.current.display(),
-        expected: c.expected.display(),
-        baseline: c.baseline.display(),
-    }
-}
-
-fn diff_to_dto(d: &DiffItem) -> DiffDto {
-    DiffDto {
+fn diff_to_dto(d: &DiffItem) -> DiffKeyDto {
+    DiffKeyDto {
         key: d.key.clone(),
         category: d.category.label(),
-        before: d.before.display(),
-        after: d.after.display(),
-        system_value: d.system_value.clone(),
-        note: d.note.clone(),
     }
 }
 
@@ -436,38 +486,34 @@ fn broadcast_label(b: &BroadcastResult) -> String {
 }
 
 fn format_conflicts_text(conflicts: &[ConflictItem], hint: &str) -> String {
-    let mut out = format!("检测到 {} 项外部修改冲突，已中止操作：\n", conflicts.len());
+    let mut out = if is_en() {
+        format!(
+            "Detected {} external modification conflict(s); operation aborted:\n",
+            conflicts.len()
+        )
+    } else {
+        format!("检测到 {} 项外部修改冲突，已中止操作：\n", conflicts.len())
+    };
     for c in conflicts {
-        out.push_str(&format!(
-            "  - {}：期望 {}，当前实际 {}（原始基线：{}）\n",
-            c.key,
-            c.expected.display(),
-            c.current.display(),
-            c.baseline.display()
-        ));
+        out.push_str(&format!("  - {}\n", c.key));
     }
     if !hint.is_empty() {
-        out.push_str(&format!("提示：{}\n", hint));
+        if is_en() {
+            out.push_str(&format!("Hint: {}\n", hint));
+        } else {
+            out.push_str(&format!("提示：{}\n", hint));
+        }
     }
     out
 }
 
 fn format_diffs_text(diffs: &[DiffItem]) -> String {
     if diffs.is_empty() {
-        return "  (无环境变量差异)\n".to_string();
+        return tr("  (无环境变量差异)\n", "  (no environment variable changes)\n").to_string();
     }
     let mut out = String::new();
     for d in diffs {
-        out.push_str(&format!(
-            "  [{}] {}: {} -> {}\n",
-            d.category.label(),
-            d.key,
-            d.before.display(),
-            d.after.display()
-        ));
-        if let Some(ref note) = d.note {
-            out.push_str(&format!("      说明：{}\n", note));
-        }
+        out.push_str(&format!("  [{}] {}\n", d.category.label(), d.key));
     }
     out
 }
@@ -475,7 +521,7 @@ fn format_diffs_text(diffs: &[DiffItem]) -> String {
 fn resolve_profile<'a>(profiles: &'a [Profile], query: &str) -> Result<&'a Profile, String> {
     let q = query.trim();
     if q.is_empty() {
-        return Err("方案名称或 ID 不能为空".to_string());
+        return Err(tr("方案名称或 ID 不能为空", "Profile name or ID cannot be empty").to_string());
     }
 
     // 1. Exact ID match
@@ -505,10 +551,7 @@ fn resolve_profile<'a>(profiles: &'a [Profile], query: &str) -> Result<&'a Profi
     }
 
     // 4. Unique ID prefix match
-    let id_prefix: Vec<&Profile> = profiles
-        .iter()
-        .filter(|p| p.id.starts_with(q))
-        .collect();
+    let id_prefix: Vec<&Profile> = profiles.iter().filter(|p| p.id.starts_with(q)).collect();
     if id_prefix.len() == 1 {
         return Ok(id_prefix[0]);
     }
@@ -516,14 +559,28 @@ fn resolve_profile<'a>(profiles: &'a [Profile], query: &str) -> Result<&'a Profi
         return Err(ambiguous_profile_error(q, &id_prefix));
     }
 
-    Err(format!(
-        "未找到方案「{}」。请使用 `switchenv-cli list` 查看可用方案。",
-        q
-    ))
+    Err(if is_en() {
+        format!(
+            "Profile \"{}\" not found. Run `switchenv-cli list` to see available profiles.",
+            q
+        )
+    } else {
+        format!(
+            "未找到方案「{}」。请使用 `switchenv-cli list` 查看可用方案。",
+            q
+        )
+    })
 }
 
 fn ambiguous_profile_error(query: &str, matches: &[&Profile]) -> String {
-    let mut msg = format!("找到多个匹配「{}」的方案，请改用完整 ID 指定：\n", query);
+    let mut msg = if is_en() {
+        format!(
+            "Multiple profiles match \"{}\". Specify the full ID instead:\n",
+            query
+        )
+    } else {
+        format!("找到多个匹配「{}」的方案，请改用完整 ID 指定：\n", query)
+    };
     for p in matches {
         msg.push_str(&format!("  - {} ({})\n", p.name, p.id));
     }
@@ -533,15 +590,42 @@ fn ambiguous_profile_error(query: &str, matches: &[&Profile]) -> String {
 fn cmd_list(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
     let profiles = match storage.list_profiles() {
         Ok(p) => p,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取方案列表失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to list profiles: {}\n", e)
+                } else {
+                    format!("读取方案列表失败：{}\n", e)
+                },
+            )
+        }
     };
     let applied = match storage.load_applied_state() {
         Ok(a) => a,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取当前状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load applied state: {}\n", e)
+                } else {
+                    format!("读取当前状态失败：{}\n", e)
+                },
+            )
+        }
     };
     let pending = match storage.load_pending_recovery() {
         Ok(p) => p,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取恢复状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load recovery state: {}\n", e)
+                } else {
+                    format!("读取恢复状态失败：{}\n", e)
+                },
+            )
+        }
     };
     let conflicts = match &applied {
         Some(a) => detect_conflicts(a, env).unwrap_or_default(),
@@ -578,14 +662,21 @@ fn cmd_list(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
 
     let mut out = String::new();
     if pending.is_some() {
-        out.push_str("警告：存在未完成的异常中断恢复记录，建议先在桌面端完成恢复。\n\n");
+        out.push_str(tr(
+            "警告：存在未完成的异常中断恢复记录，建议先在桌面端完成恢复。\n\n",
+            "Warning: Unfinished crash recovery record found. Complete recovery in the desktop app first.\n\n",
+        ));
     }
     if profiles.is_empty() {
-        out.push_str("当前没有任何环境变量方案。\n");
+        out.push_str(tr("当前没有任何环境变量方案。\n", "No profiles configured.\n"));
         return CliOutput::ok(out);
     }
 
-    out.push_str(&format!("共 {} 个方案：\n", profiles.len()));
+    if is_en() {
+        out.push_str(&format!("{} profile(s):\n", profiles.len()));
+    } else {
+        out.push_str(&format!("共 {} 个方案：\n", profiles.len()));
+    }
     for p in &profiles {
         let is_active = active_id == Some(p.id.as_str());
         let marker = if is_active { "*" } else { " " };
@@ -600,21 +691,44 @@ fn cmd_list(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
         } else {
             format!("  - {}", p.note.trim())
         };
-        out.push_str(&format!(
-            " {} {}  [{}]  ({} 变量{}, rev {}){}\n",
-            marker,
-            p.name,
-            short_id(&p.id),
-            var_count,
-            path_part,
-            p.revision,
-            note_part
-        ));
+        if is_en() {
+            out.push_str(&format!(
+                " {} {}  [{}]  ({} vars{}, rev {}){}\n",
+                marker,
+                p.name,
+                short_id(&p.id),
+                var_count,
+                path_part,
+                p.revision,
+                note_part
+            ));
+        } else {
+            out.push_str(&format!(
+                " {} {}  [{}]  ({} 变量{}, rev {}){}\n",
+                marker,
+                p.name,
+                short_id(&p.id),
+                var_count,
+                path_part,
+                p.revision,
+                note_part
+            ));
+        }
     }
 
     if let Some(ref a) = applied {
         if conflicts.is_empty() {
-            out.push_str(&format!("\n当前启用：{}\n", a.profile_name));
+            if is_en() {
+                out.push_str(&format!("\nActive: {}\n", a.profile_name));
+            } else {
+                out.push_str(&format!("\n当前启用：{}\n", a.profile_name));
+            }
+        } else if is_en() {
+            out.push_str(&format!(
+                "\nActive: {} (Warning: {} external conflict(s) detected)\n",
+                a.profile_name,
+                conflicts.len()
+            ));
         } else {
             out.push_str(&format!(
                 "\n当前启用：{}（警告：检测到 {} 项外部修改冲突）\n",
@@ -623,7 +737,7 @@ fn cmd_list(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
             ));
         }
     } else {
-        out.push_str("\n当前未启用任何方案。\n");
+        out.push_str(tr("\n当前未启用任何方案。\n", "\nNo active profile.\n"));
     }
 
     CliOutput::ok(out)
@@ -632,17 +746,42 @@ fn cmd_list(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
 fn cmd_status(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
     let applied = match storage.load_applied_state() {
         Ok(a) => a,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取当前状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load applied state: {}\n", e)
+                } else {
+                    format!("读取当前状态失败：{}\n", e)
+                },
+            )
+        }
     };
     let pending = match storage.load_pending_recovery() {
         Ok(p) => p,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取恢复状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load recovery state: {}\n", e)
+                } else {
+                    format!("读取恢复状态失败：{}\n", e)
+                },
+            )
+        }
     };
     let conflicts = match &applied {
         Some(a) => match detect_conflicts(a, env) {
             Ok(c) => c,
             Err(e) => {
-                return CliOutput::err(exit_code::ERROR, format!("检查环境变量冲突失败：{}\n", e))
+                return CliOutput::err(
+                    exit_code::ERROR,
+                    if is_en() {
+                        format!("Failed to check environment conflicts: {}\n", e)
+                    } else {
+                        format!("检查环境变量冲突失败：{}\n", e)
+                    },
+                )
             }
         },
         None => Vec::new(),
@@ -657,19 +796,10 @@ fn cmd_status(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
             applied_at: applied.as_ref().map(|a| a.applied_at.to_rfc3339()),
             has_pending_recovery: pending.is_some(),
             pending_recovery_operation: pending.as_ref().map(|p| p.operation.clone()),
-            conflicts: conflicts.iter().map(conflict_to_dto).collect(),
+            conflict_keys: conflicts.iter().map(|c| c.key.clone()).collect(),
             managed_keys: applied
                 .as_ref()
-                .map(|a| {
-                    a.managed_keys
-                        .values()
-                        .map(|m| ManagedKeyDto {
-                            key: m.key.clone(),
-                            expected: m.expected.display(),
-                            baseline: m.baseline.display(),
-                        })
-                        .collect()
-                })
+                .map(|a| a.managed_keys.values().map(|m| m.key.clone()).collect())
                 .unwrap_or_default(),
         };
         return CliOutput::with_json(exit_code::OK, &dto);
@@ -677,166 +807,56 @@ fn cmd_status(storage: &Storage, env: &dyn EnvStore, json: bool) -> CliOutput {
 
     let mut out = String::new();
     if let Some(ref p) = pending {
-        out.push_str(&format!(
-            "恢复状态：存在未完成的操作（{}）\n",
-            p.operation
-        ));
+        if is_en() {
+            out.push_str(&format!(
+                "Recovery: Unfinished operation ({})\n",
+                p.operation
+            ));
+        } else {
+            out.push_str(&format!("恢复状态：存在未完成的操作（{}）\n", p.operation));
+        }
     }
 
     match applied {
         None => {
-            out.push_str("当前状态：未启用任何方案\n");
+            out.push_str(tr(
+                "当前状态：未启用任何方案\n",
+                "Status: No active profile\n",
+            ));
         }
         Some(a) => {
-            out.push_str(&format!(
-                "当前状态：已启用「{}」 [{}] (rev {})\n",
-                a.profile_name,
-                short_id(&a.profile_id),
-                a.revision
-            ));
-            out.push_str(&format!("启用时间：{}\n", a.applied_at.to_rfc3339()));
-            out.push_str(&format!("受管变量：{} 项\n", a.managed_keys.len()));
-            for m in a.managed_keys.values() {
+            if is_en() {
                 out.push_str(&format!(
-                    "  - {} = {} (原基线: {})\n",
-                    m.key,
-                    m.expected.display(),
-                    m.baseline.display()
+                    "Status: Active \"{}\" [{}] (rev {})\n",
+                    a.profile_name,
+                    short_id(&a.profile_id),
+                    a.revision
                 ));
+                out.push_str(&format!("Applied at: {}\n", a.applied_at.to_rfc3339()));
+                out.push_str(&format!("Managed keys ({}):\n", a.managed_keys.len()));
+            } else {
+                out.push_str(&format!(
+                    "当前状态：已启用「{}」 [{}] (rev {})\n",
+                    a.profile_name,
+                    short_id(&a.profile_id),
+                    a.revision
+                ));
+                out.push_str(&format!("启用时间：{}\n", a.applied_at.to_rfc3339()));
+                out.push_str(&format!("受管变量名（{} 项）：\n", a.managed_keys.len()));
+            }
+            for m in a.managed_keys.values() {
+                out.push_str(&format!("  - {}\n", m.key));
             }
             if !conflicts.is_empty() {
                 out.push('\n');
                 out.push_str(&format_conflicts_text(
                     &conflicts,
-                    "可运行 `switchenv-cli deactivate --keep-external` 停用并保留外部改动。",
+                    tr(
+                        "可运行 `switchenv-cli deactivate --keep-external` 停用并保留外部改动。",
+                        "Run `switchenv-cli deactivate --keep-external` to deactivate while keeping external changes.",
+                    ),
                 ));
             }
-        }
-    }
-
-    CliOutput::ok(out)
-}
-
-fn cmd_show(storage: &Storage, target: Option<&str>, json: bool) -> CliOutput {
-    let profiles = match storage.list_profiles() {
-        Ok(p) => p,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取方案列表失败：{}\n", e)),
-    };
-    let applied = match storage.load_applied_state() {
-        Ok(a) => a,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取当前状态失败：{}\n", e)),
-    };
-
-    let profile = match target {
-        Some(q) => match resolve_profile(&profiles, q) {
-            Ok(p) => p,
-            Err(msg) => return CliOutput::err(exit_code::ERROR, format!("{}\n", msg)),
-        },
-        None => match &applied {
-            Some(a) => match profiles.iter().find(|p| p.id == a.profile_id) {
-                Some(p) => p,
-                None => {
-                    return CliOutput::err(
-                        exit_code::ERROR,
-                        format!("当前启用的方案（{}）已不存在。\n", a.profile_name),
-                    )
-                }
-            },
-            None => {
-                return CliOutput::err(
-                    exit_code::ERROR,
-                    "当前未启用任何方案，请指定要查看的方案名称或 ID。\n",
-                )
-            }
-        },
-    };
-
-    let is_active = applied
-        .as_ref()
-        .is_some_and(|a| a.profile_id == profile.id);
-
-    let (variables, path_entries, parse_errors) = match parse_profile_text_with_path(&profile.raw_text)
-    {
-        Ok(parsed) => {
-            let paths = if !profile.path_entries.is_empty() {
-                profile.path_entries.clone()
-            } else {
-                parsed.path_entries
-            };
-            (parsed.actions, paths, Vec::new())
-        }
-        Err(errs) => (
-            Vec::new(),
-            profile.path_entries.clone(),
-            errs.into_iter().map(|e| e.to_string()).collect::<Vec<_>>(),
-        ),
-    };
-
-    if json {
-        let dto = ShowResponseDto {
-            id: profile.id.clone(),
-            name: profile.name.clone(),
-            note: profile.note.clone(),
-            revision: profile.revision,
-            active: is_active,
-            updated_at: profile.updated_at.to_rfc3339(),
-            variables: variables
-                .iter()
-                .map(|a| match a {
-                    VarAction::Set { key, value } => VarActionDto {
-                        kind: "set",
-                        key: key.clone(),
-                        value: Some(value.clone()),
-                    },
-                    VarAction::Unset { key } => VarActionDto {
-                        kind: "unset",
-                        key: key.clone(),
-                        value: None,
-                    },
-                })
-                .collect(),
-            path_entries,
-            parse_errors,
-        };
-        return CliOutput::with_json(exit_code::OK, &dto);
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!(
-        "方案：{}{}\n",
-        profile.name,
-        if is_active { "（当前已启用）" } else { "" }
-    ));
-    out.push_str(&format!("ID：  {}\n", profile.id));
-    out.push_str(&format!("版本：rev {}\n", profile.revision));
-    if !profile.note.trim().is_empty() {
-        out.push_str(&format!("备注：{}\n", profile.note.trim()));
-    }
-    out.push_str(&format!("更新：{}\n", profile.updated_at.to_rfc3339()));
-
-    if !parse_errors.is_empty() {
-        out.push_str("\n语法错误：\n");
-        for e in &parse_errors {
-            out.push_str(&format!("  - {}\n", e));
-        }
-    }
-
-    out.push_str(&format!("\n环境变量（{} 项）：\n", variables.len()));
-    if variables.is_empty() {
-        out.push_str("  (无)\n");
-    } else {
-        for act in &variables {
-            match act {
-                VarAction::Set { key, value } => out.push_str(&format!("  {}={}\n", key, value)),
-                VarAction::Unset { key } => out.push_str(&format!("  unset {}\n", key)),
-            }
-        }
-    }
-
-    if !path_entries.is_empty() {
-        out.push_str(&format!("\nPath 前置目录（{} 项）：\n", path_entries.len()));
-        for dir in &path_entries {
-            out.push_str(&format!("  + {}\n", dir));
         }
     }
 
@@ -852,10 +872,17 @@ fn cmd_switch(
     json: bool,
 ) -> CliOutput {
     if let Ok(Some(pending)) = storage.load_pending_recovery() {
-        let msg = format!(
-            "存在未完成的异常恢复记录（{}），请先完成恢复后再切换方案。",
-            pending.operation
-        );
+        let msg = if is_en() {
+            format!(
+                "Unfinished recovery record ({}). Complete recovery before switching.",
+                pending.operation
+            )
+        } else {
+            format!(
+                "存在未完成的异常恢复记录（{}），请先完成恢复后再切换方案。",
+                pending.operation
+            )
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::CONFLICT_OR_BLOCKED,
@@ -868,18 +895,34 @@ fn cmd_switch(
                     changed: false,
                     broadcast: None,
                     diffs: Vec::new(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: vec![msg.clone()],
                     message: msg,
                 },
             );
         }
-        return CliOutput::err(exit_code::CONFLICT_OR_BLOCKED, format!("错误：{}\n", msg));
+        return CliOutput::err(
+            exit_code::CONFLICT_OR_BLOCKED,
+            if is_en() {
+                format!("Error: {}\n", msg)
+            } else {
+                format!("错误：{}\n", msg)
+            },
+        );
     }
 
     let profiles = match storage.list_profiles() {
         Ok(p) => p,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取方案列表失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to list profiles: {}\n", e)
+                } else {
+                    format!("读取方案列表失败：{}\n", e)
+                },
+            )
+        }
     };
     let profile = match resolve_profile(&profiles, target) {
         Ok(p) => p,
@@ -896,19 +939,35 @@ fn cmd_switch(
                         changed: false,
                         broadcast: None,
                         diffs: Vec::new(),
-                        conflicts: Vec::new(),
+                        conflict_keys: Vec::new(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
                 );
             }
-            return CliOutput::err(exit_code::ERROR, format!("错误：{}\n", msg));
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Error: {}\n", msg)
+                } else {
+                    format!("错误：{}\n", msg)
+                },
+            );
         }
     };
 
     let current = match storage.load_applied_state() {
         Ok(a) => a,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取当前状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load applied state: {}\n", e)
+                } else {
+                    format!("读取当前状态失败：{}\n", e)
+                },
+            )
+        }
     };
 
     let plan_res = match plan_apply_profile(profile, current.as_ref(), env, inspector) {
@@ -927,19 +986,33 @@ fn cmd_switch(
                         changed: false,
                         broadcast: None,
                         diffs: Vec::new(),
-                        conflicts: Vec::new(),
+                        conflict_keys: Vec::new(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
                 );
             }
-            return CliOutput::err(exit_code::ERROR, format!("错误：{}\n", msg));
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Error: {}\n", msg)
+                } else {
+                    format!("错误：{}\n", msg)
+                },
+            );
         }
     };
 
     let plan = match plan_res {
         PlanResult::Conflicts(conflicts) => {
-            let msg = format!("检测到 {} 项外部修改冲突，已中止切换", conflicts.len());
+            let msg = if is_en() {
+                format!(
+                    "Detected {} external modification conflict(s); switch aborted",
+                    conflicts.len()
+                )
+            } else {
+                format!("检测到 {} 项外部修改冲突，已中止切换", conflicts.len())
+            };
             if json {
                 return CliOutput::with_json(
                     exit_code::CONFLICT_OR_BLOCKED,
@@ -952,7 +1025,7 @@ fn cmd_switch(
                         changed: false,
                         broadcast: None,
                         diffs: Vec::new(),
-                        conflicts: conflicts.iter().map(conflict_to_dto).collect(),
+                        conflict_keys: conflicts.iter().map(|c| c.key.clone()).collect(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
@@ -962,7 +1035,10 @@ fn cmd_switch(
                 exit_code::CONFLICT_OR_BLOCKED,
                 format_conflicts_text(
                     &conflicts,
-                    "可先运行 `switchenv-cli deactivate --keep-external` 停用并保留外部改动，或在桌面端处理冲突。",
+                    tr(
+                        "可先运行 `switchenv-cli deactivate --keep-external` 停用并保留外部改动，或在桌面端处理冲突。",
+                        "Run `switchenv-cli deactivate --keep-external` first, or resolve conflicts in the desktop app.",
+                    ),
                 ),
             );
         }
@@ -970,7 +1046,7 @@ fn cmd_switch(
     };
 
     if !plan.blocked_reasons.is_empty() {
-        let msg = plan.blocked_reasons.join("；");
+        let msg = plan.blocked_reasons.join("; ");
         if json {
             return CliOutput::with_json(
                 exit_code::CONFLICT_OR_BLOCKED,
@@ -983,13 +1059,16 @@ fn cmd_switch(
                     changed: false,
                     broadcast: None,
                     diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: plan.blocked_reasons.clone(),
                     message: msg,
                 },
             );
         }
-        let mut err = String::from("存在阻止项，无法切换方案：\n");
+        let mut err = String::from(tr(
+            "存在阻止项，无法切换方案：\n",
+            "Blocked; cannot switch profile:\n",
+        ));
         for r in &plan.blocked_reasons {
             err.push_str(&format!("  - {}\n", r));
         }
@@ -1002,7 +1081,11 @@ fn cmd_switch(
         && plan.diffs.is_empty();
 
     if already_same {
-        let msg = format!("方案「{}」已处于启用状态，无变更。", profile.name);
+        let msg = if is_en() {
+            format!("Profile \"{}\" is already active; no changes.", profile.name)
+        } else {
+            format!("方案「{}」已处于启用状态，无变更。", profile.name)
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::OK,
@@ -1015,7 +1098,7 @@ fn cmd_switch(
                     changed: false,
                     broadcast: None,
                     diffs: Vec::new(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: Vec::new(),
                     message: msg,
                 },
@@ -1025,11 +1108,19 @@ fn cmd_switch(
     }
 
     if dry_run {
-        let msg = format!(
-            "预览：切换到方案「{}」将执行 {} 项变更（未写入）",
-            profile.name,
-            plan.diffs.len()
-        );
+        let msg = if is_en() {
+            format!(
+                "Preview: switching to \"{}\" will apply {} key change(s) (dry-run, not written)",
+                profile.name,
+                plan.diffs.len()
+            )
+        } else {
+            format!(
+                "预览：切换到方案「{}」将执行 {} 项变更（未写入）",
+                profile.name,
+                plan.diffs.len()
+            )
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::OK,
@@ -1042,7 +1133,7 @@ fn cmd_switch(
                     changed: false,
                     broadcast: None,
                     diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: Vec::new(),
                     message: msg,
                 },
@@ -1053,7 +1144,11 @@ fn cmd_switch(
         return CliOutput::ok(out);
     }
 
-    let summary = format!("CLI 应用方案「{}」", profile.name);
+    let summary = if is_en() {
+        format!("CLI apply profile \"{}\"", profile.name)
+    } else {
+        format!("CLI 应用方案「{}」", profile.name)
+    };
     let outcome = match execute_plan(&plan, HistoryActionKind::Apply, summary, env, storage) {
         Ok(o) => o,
         Err(e) => {
@@ -1070,13 +1165,20 @@ fn cmd_switch(
                         changed: false,
                         broadcast: None,
                         diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                        conflicts: Vec::new(),
+                        conflict_keys: Vec::new(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
                 );
             }
-            return CliOutput::err(exit_code::ERROR, format!("切换失败：{}\n", msg));
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Switch failed: {}\n", msg)
+                } else {
+                    format!("切换失败：{}\n", msg)
+                },
+            );
         }
     };
 
@@ -1093,24 +1195,39 @@ fn cmd_switch(
                     changed: false,
                     broadcast: Some(broadcast_label(&outcome.broadcast)),
                     diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                    conflicts: outcome
+                    conflict_keys: outcome
                         .rollback_conflicts
                         .iter()
-                        .map(conflict_to_dto)
+                        .map(|c| c.key.clone())
                         .collect(),
                     blocked_reasons: Vec::new(),
                     message: err_msg,
                 },
             );
         }
-        return CliOutput::err(exit_code::ERROR, format!("切换失败：{}\n", err_msg));
+        return CliOutput::err(
+            exit_code::ERROR,
+            if is_en() {
+                format!("Switch failed: {}\n", err_msg)
+            } else {
+                format!("切换失败：{}\n", err_msg)
+            },
+        );
     }
 
-    let msg = format!(
-        "已切换到方案「{}」（共 {} 项变更）。新启动的终端和进程将自动生效。",
-        profile.name,
-        plan.diffs.len()
-    );
+    let msg = if is_en() {
+        format!(
+            "Switched to profile \"{}\" ({} key change(s)). New terminals and processes will pick up the updated environment.",
+            profile.name,
+            plan.diffs.len()
+        )
+    } else {
+        format!(
+            "已切换到方案「{}」（共 {} 项变更）。新启动的终端和进程将自动生效。",
+            profile.name,
+            plan.diffs.len()
+        )
+    };
     if json {
         return CliOutput::with_json(
             exit_code::OK,
@@ -1123,7 +1240,7 @@ fn cmd_switch(
                 changed: true,
                 broadcast: Some(broadcast_label(&outcome.broadcast)),
                 diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                conflicts: Vec::new(),
+                conflict_keys: Vec::new(),
                 blocked_reasons: Vec::new(),
                 message: msg,
             },
@@ -1135,10 +1252,17 @@ fn cmd_switch(
         out.push_str(&format_diffs_text(&plan.diffs));
     }
     if !matches!(outcome.broadcast, BroadcastResult::Sent) {
-        out.push_str(&format!(
-            "提示：WM_SETTINGCHANGE 广播状态：{}\n",
-            broadcast_label(&outcome.broadcast)
-        ));
+        if is_en() {
+            out.push_str(&format!(
+                "Note: WM_SETTINGCHANGE broadcast status: {}\n",
+                broadcast_label(&outcome.broadcast)
+            ));
+        } else {
+            out.push_str(&format!(
+                "提示：WM_SETTINGCHANGE 广播状态：{}\n",
+                broadcast_label(&outcome.broadcast)
+            ));
+        }
     }
     CliOutput::ok(out)
 }
@@ -1151,10 +1275,17 @@ fn cmd_deactivate(
     json: bool,
 ) -> CliOutput {
     if let Ok(Some(pending)) = storage.load_pending_recovery() {
-        let msg = format!(
-            "存在未完成的异常恢复记录（{}），请先完成恢复后再停用方案。",
-            pending.operation
-        );
+        let msg = if is_en() {
+            format!(
+                "Unfinished recovery record ({}). Complete recovery before deactivating.",
+                pending.operation
+            )
+        } else {
+            format!(
+                "存在未完成的异常恢复记录（{}），请先完成恢复后再停用方案。",
+                pending.operation
+            )
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::CONFLICT_OR_BLOCKED,
@@ -1167,19 +1298,30 @@ fn cmd_deactivate(
                     changed: false,
                     broadcast: None,
                     diffs: Vec::new(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: vec![msg.clone()],
                     message: msg,
                 },
             );
         }
-        return CliOutput::err(exit_code::CONFLICT_OR_BLOCKED, format!("错误：{}\n", msg));
+        return CliOutput::err(
+            exit_code::CONFLICT_OR_BLOCKED,
+            if is_en() {
+                format!("Error: {}\n", msg)
+            } else {
+                format!("错误：{}\n", msg)
+            },
+        );
     }
 
     let current = match storage.load_applied_state() {
         Ok(Some(a)) => a,
         Ok(None) => {
-            let msg = "当前未启用任何方案，无需停用。".to_string();
+            let msg = tr(
+                "当前未启用任何方案，无需停用。",
+                "No active profile to deactivate.",
+            )
+            .to_string();
             if json {
                 return CliOutput::with_json(
                     exit_code::OK,
@@ -1192,7 +1334,7 @@ fn cmd_deactivate(
                         changed: false,
                         broadcast: None,
                         diffs: Vec::new(),
-                        conflicts: Vec::new(),
+                        conflict_keys: Vec::new(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
@@ -1200,7 +1342,16 @@ fn cmd_deactivate(
             }
             return CliOutput::ok(format!("{}\n", msg));
         }
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("读取当前状态失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to load applied state: {}\n", e)
+                } else {
+                    format!("读取当前状态失败：{}\n", e)
+                },
+            )
+        }
     };
 
     if keep_external {
@@ -1209,12 +1360,28 @@ fn cmd_deactivate(
 
     let plan_res = match plan_deactivate(&current, env) {
         Ok(r) => r,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("规划停用失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to plan deactivation: {}\n", e)
+                } else {
+                    format!("规划停用失败：{}\n", e)
+                },
+            )
+        }
     };
 
     let plan = match plan_res {
         PlanResult::Conflicts(conflicts) => {
-            let msg = format!("检测到 {} 项外部修改冲突，已中止停用", conflicts.len());
+            let msg = if is_en() {
+                format!(
+                    "Detected {} external modification conflict(s); deactivation aborted",
+                    conflicts.len()
+                )
+            } else {
+                format!("检测到 {} 项外部修改冲突，已中止停用", conflicts.len())
+            };
             if json {
                 return CliOutput::with_json(
                     exit_code::CONFLICT_OR_BLOCKED,
@@ -1227,7 +1394,7 @@ fn cmd_deactivate(
                         changed: false,
                         broadcast: None,
                         diffs: Vec::new(),
-                        conflicts: conflicts.iter().map(conflict_to_dto).collect(),
+                        conflict_keys: conflicts.iter().map(|c| c.key.clone()).collect(),
                         blocked_reasons: Vec::new(),
                         message: msg,
                     },
@@ -1237,7 +1404,10 @@ fn cmd_deactivate(
                 exit_code::CONFLICT_OR_BLOCKED,
                 format_conflicts_text(
                     &conflicts,
-                    "可加上 `--keep-external` 停用并保留外部改动。",
+                    tr(
+                        "可加上 `--keep-external` 停用并保留外部改动。",
+                        "Pass `--keep-external` to deactivate while keeping external changes.",
+                    ),
                 ),
             );
         }
@@ -1245,11 +1415,19 @@ fn cmd_deactivate(
     };
 
     if dry_run {
-        let msg = format!(
-            "预览：停用方案「{}」将恢复 {} 项变量（未写入）",
-            current.profile_name,
-            plan.diffs.len()
-        );
+        let msg = if is_en() {
+            format!(
+                "Preview: deactivating \"{}\" will restore {} key(s) (dry-run, not written)",
+                current.profile_name,
+                plan.diffs.len()
+            )
+        } else {
+            format!(
+                "预览：停用方案「{}」将恢复 {} 项变量（未写入）",
+                current.profile_name,
+                plan.diffs.len()
+            )
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::OK,
@@ -1262,7 +1440,7 @@ fn cmd_deactivate(
                     changed: false,
                     broadcast: None,
                     diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                    conflicts: Vec::new(),
+                    conflict_keys: Vec::new(),
                     blocked_reasons: Vec::new(),
                     message: msg,
                 },
@@ -1273,10 +1451,23 @@ fn cmd_deactivate(
         return CliOutput::ok(out);
     }
 
-    let summary = format!("CLI 停用方案「{}」", current.profile_name);
+    let summary = if is_en() {
+        format!("CLI deactivate profile \"{}\"", current.profile_name)
+    } else {
+        format!("CLI 停用方案「{}」", current.profile_name)
+    };
     let outcome = match execute_plan(&plan, HistoryActionKind::Deactivate, summary, env, storage) {
         Ok(o) => o,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("停用失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Deactivation failed: {}\n", e)
+                } else {
+                    format!("停用失败：{}\n", e)
+                },
+            )
+        }
     };
 
     if let Some(err_msg) = outcome.error_message {
@@ -1292,24 +1483,39 @@ fn cmd_deactivate(
                     changed: false,
                     broadcast: Some(broadcast_label(&outcome.broadcast)),
                     diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                    conflicts: outcome
+                    conflict_keys: outcome
                         .rollback_conflicts
                         .iter()
-                        .map(conflict_to_dto)
+                        .map(|c| c.key.clone())
                         .collect(),
                     blocked_reasons: Vec::new(),
                     message: err_msg,
                 },
             );
         }
-        return CliOutput::err(exit_code::ERROR, format!("停用失败：{}\n", err_msg));
+        return CliOutput::err(
+            exit_code::ERROR,
+            if is_en() {
+                format!("Deactivation failed: {}\n", err_msg)
+            } else {
+                format!("停用失败：{}\n", err_msg)
+            },
+        );
     }
 
-    let msg = format!(
-        "已停用方案「{}」（已恢复 {} 项变量）。新启动的终端和进程将自动生效。",
-        current.profile_name,
-        plan.diffs.len()
-    );
+    let msg = if is_en() {
+        format!(
+            "Deactivated profile \"{}\" ({} key(s) restored). New terminals and processes will pick up the restored environment.",
+            current.profile_name,
+            plan.diffs.len()
+        )
+    } else {
+        format!(
+            "已停用方案「{}」（已恢复 {} 项变量）。新启动的终端和进程将自动生效。",
+            current.profile_name,
+            plan.diffs.len()
+        )
+    };
     if json {
         return CliOutput::with_json(
             exit_code::OK,
@@ -1322,7 +1528,7 @@ fn cmd_deactivate(
                 changed: true,
                 broadcast: Some(broadcast_label(&outcome.broadcast)),
                 diffs: plan.diffs.iter().map(diff_to_dto).collect(),
-                conflicts: Vec::new(),
+                conflict_keys: Vec::new(),
                 blocked_reasons: Vec::new(),
                 message: msg,
             },
@@ -1345,7 +1551,16 @@ fn cmd_deactivate_keep_external(
 ) -> CliOutput {
     let conflicts = match detect_conflicts(current, env) {
         Ok(c) => c,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("检查冲突失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Failed to check conflicts: {}\n", e)
+                } else {
+                    format!("检查冲突失败：{}\n", e)
+                },
+            )
+        }
     };
 
     if dry_run {
@@ -1355,33 +1570,48 @@ fn cmd_deactivate_keep_external(
             let cur = match env.read_user_value(&m.key) {
                 Ok(v) => v,
                 Err(e) => {
-                    return CliOutput::err(exit_code::ERROR, format!("读取变量失败：{}\n", e))
+                    return CliOutput::err(
+                        exit_code::ERROR,
+                        if is_en() {
+                            format!("Failed to read variable: {}\n", e)
+                        } else {
+                            format!("读取变量失败：{}\n", e)
+                        },
+                    )
                 }
             };
             if cur == m.expected {
                 if cur != m.baseline {
                     restore_count += 1;
                     details.push_str(&format!(
-                        "  [恢复原基线] {}: {} -> {}\n",
-                        m.key,
-                        cur.display(),
-                        m.baseline.display()
+                        "  [{}] {}\n",
+                        tr("恢复原基线", "Restore Baseline"),
+                        m.key
                     ));
                 }
             } else {
                 details.push_str(&format!(
-                    "  [保留外部改动] {}: 当前 {}\n",
-                    m.key,
-                    cur.display()
+                    "  [{}] {}\n",
+                    tr("保留外部改动", "Keep External"),
+                    m.key
                 ));
             }
         }
-        let msg = format!(
-            "预览：停用方案「{}」并保留 {} 项外部改动，恢复 {} 项变量（未写入）",
-            current.profile_name,
-            conflicts.len(),
-            restore_count
-        );
+        let msg = if is_en() {
+            format!(
+                "Preview: deactivating \"{}\" will keep {} external change(s) and restore {} key(s) (dry-run, not written)",
+                current.profile_name,
+                conflicts.len(),
+                restore_count
+            )
+        } else {
+            format!(
+                "预览：停用方案「{}」并保留 {} 项外部改动，恢复 {} 项变量（未写入）",
+                current.profile_name,
+                conflicts.len(),
+                restore_count
+            )
+        };
         if json {
             return CliOutput::with_json(
                 exit_code::OK,
@@ -1394,7 +1624,7 @@ fn cmd_deactivate_keep_external(
                     changed: false,
                     broadcast: None,
                     diffs: Vec::new(),
-                    conflicts: conflicts.iter().map(conflict_to_dto).collect(),
+                    conflict_keys: conflicts.iter().map(|c| c.key.clone()).collect(),
                     blocked_reasons: Vec::new(),
                     message: msg,
                 },
@@ -1409,7 +1639,16 @@ fn cmd_deactivate_keep_external(
 
     let outcome = match resolve_conflicts_deactivate_keep_external(current, env, storage) {
         Ok(o) => o,
-        Err(e) => return CliOutput::err(exit_code::ERROR, format!("停用失败：{}\n", e)),
+        Err(e) => {
+            return CliOutput::err(
+                exit_code::ERROR,
+                if is_en() {
+                    format!("Deactivation failed: {}\n", e)
+                } else {
+                    format!("停用失败：{}\n", e)
+                },
+            )
+        }
     };
 
     if let Some(err_msg) = outcome.error_message {
@@ -1425,24 +1664,39 @@ fn cmd_deactivate_keep_external(
                     changed: false,
                     broadcast: Some(broadcast_label(&outcome.broadcast)),
                     diffs: Vec::new(),
-                    conflicts: outcome
+                    conflict_keys: outcome
                         .rollback_conflicts
                         .iter()
-                        .map(conflict_to_dto)
+                        .map(|c| c.key.clone())
                         .collect(),
                     blocked_reasons: Vec::new(),
                     message: err_msg,
                 },
             );
         }
-        return CliOutput::err(exit_code::ERROR, format!("停用失败：{}\n", err_msg));
+        return CliOutput::err(
+            exit_code::ERROR,
+            if is_en() {
+                format!("Deactivation failed: {}\n", err_msg)
+            } else {
+                format!("停用失败：{}\n", err_msg)
+            },
+        );
     }
 
-    let msg = format!(
-        "已停用方案「{}」并保留 {} 项外部改动。",
-        current.profile_name,
-        conflicts.len()
-    );
+    let msg = if is_en() {
+        format!(
+            "Deactivated profile \"{}\" while keeping {} external change(s).",
+            current.profile_name,
+            conflicts.len()
+        )
+    } else {
+        format!(
+            "已停用方案「{}」并保留 {} 项外部改动。",
+            current.profile_name,
+            conflicts.len()
+        )
+    };
     if json {
         return CliOutput::with_json(
             exit_code::OK,
@@ -1455,7 +1709,7 @@ fn cmd_deactivate_keep_external(
                 changed: true,
                 broadcast: Some(broadcast_label(&outcome.broadcast)),
                 diffs: Vec::new(),
-                conflicts: conflicts.iter().map(conflict_to_dto).collect(),
+                conflict_keys: conflicts.iter().map(|c| c.key.clone()).collect(),
                 blocked_reasons: Vec::new(),
                 message: msg,
             },

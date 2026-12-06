@@ -5,6 +5,7 @@ use switchenv::cli::{exit_code, run_cli_with_deps, CliOutput};
 use switchenv::core::engine::{BroadcastResult, EngineError, EnvStore};
 use switchenv::core::model::{normalize_key, AppSettings, BaselineValue, RegistryValue};
 use switchenv::core::path::{DirInspectError, DriveKind, InspectedDir, PathInspector};
+use switchenv::i18n::{set_language, Language};
 use switchenv::storage::{CryptoProvider, Storage};
 
 struct PassthroughCrypto;
@@ -141,6 +142,8 @@ impl PathInspector for MockPathInspector {
     }
 }
 
+static LANG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn run(storage: &Storage, env: &MockEnvStore, args: &[&str]) -> CliOutput {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     run_cli_with_deps(&owned, storage, env, &MockPathInspector)
@@ -149,12 +152,18 @@ fn run(storage: &Storage, env: &MockEnvStore, args: &[&str]) -> CliOutput {
 fn enable_cli(storage: &Storage, enabled: bool) {
     let mut settings = storage.load_settings().unwrap_or_else(|_| AppSettings::default());
     settings.cli_enabled = enabled;
+    settings.language = Some(Language::ZhCn);
     storage.save_settings(&settings).unwrap();
 }
 
 #[test]
 fn cli_respects_settings_toggle() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_language(Language::ZhCn);
     let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let mut init_settings = AppSettings::default();
+    init_settings.language = Some(Language::ZhCn);
+    storage.save_settings(&init_settings).unwrap();
     let env = MockEnvStore::new();
     storage
         .create_profile("开发环境", "", "APP_ENV=dev", Vec::new())
@@ -188,17 +197,18 @@ fn cli_respects_settings_toggle() {
 }
 
 #[test]
-fn cli_list_show_switch_status_and_deactivate_flow() {
+fn cli_list_switch_status_and_deactivate_never_expose_values() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
     enable_cli(&storage, true);
     let env = MockEnvStore::new();
-    env.set_user(RegistryValue::new_sz("API_BASE_URL", "http://original"));
+    env.set_user(RegistryValue::new_sz("API_BASE_URL", "http://original-secret"));
 
     let p_dev = storage
         .create_profile(
             "开发环境",
             "本地调试",
-            "API_BASE_URL=http://127.0.0.1:8080\nAPP_ENV=dev",
+            "API_BASE_URL=http://127.0.0.1:8080/super-secret-token\nAPP_ENV=dev_secret_val",
             Vec::new(),
         )
         .unwrap();
@@ -206,10 +216,18 @@ fn cli_list_show_switch_status_and_deactivate_flow() {
         .create_profile(
             "生产环境",
             "线上配置",
-            "API_BASE_URL=https://api.example.com\nLOG_LEVEL=warn",
+            "API_BASE_URL=https://api.example.com/prod-secret\nLOG_LEVEL=warn_secret",
             Vec::new(),
         )
         .unwrap();
+
+    // 0. `show` and `info` commands are removed
+    assert_eq!(run(&storage, &env, &["show"]).exit_code, exit_code::USAGE);
+    assert_eq!(
+        run(&storage, &env, &["show", "开发环境"]).exit_code,
+        exit_code::USAGE
+    );
+    assert_eq!(run(&storage, &env, &["info"]).exit_code, exit_code::USAGE);
 
     // 1. list (text + json)
     let out = run(&storage, &env, &["list"]);
@@ -217,6 +235,7 @@ fn cli_list_show_switch_status_and_deactivate_flow() {
     assert!(out.stdout.contains("开发环境"));
     assert!(out.stdout.contains("生产环境"));
     assert!(out.stdout.contains("未启用任何方案"));
+    assert!(!out.stdout.contains("super-secret-token"));
 
     let out_json = run(&storage, &env, &["ls", "--json"]);
     assert_eq!(out_json.exit_code, exit_code::OK);
@@ -224,36 +243,53 @@ fn cli_list_show_switch_status_and_deactivate_flow() {
     assert_eq!(v["profiles"].as_array().unwrap().len(), 2);
     assert!(v["active_profile_id"].is_null());
 
-    // 2. dry-run switch does not modify env or applied state
+    // 2. dry-run switch shows keys only and does not leak values or modify env
     let dry = run(&storage, &env, &["use", "开发环境", "--dry-run"]);
     assert_eq!(dry.exit_code, exit_code::OK);
     assert!(dry.stdout.contains("预览"));
+    assert!(dry.stdout.contains("API_BASE_URL"));
+    assert!(dry.stdout.contains("APP_ENV"));
+    assert!(!dry.stdout.contains("super-secret-token"));
+    assert!(!dry.stdout.contains("original-secret"));
+    assert!(!dry.stdout.contains("dev_secret_val"));
     assert_eq!(
         env.get_user_str("API_BASE_URL").as_deref(),
-        Some("http://original")
+        Some("http://original-secret")
     );
     assert_eq!(env.get_user_str("APP_ENV"), None);
 
-    // 3. switch to 开发环境 by name
+    // 3. switch to 开发环境 by name (text output also never leaks values)
     let sw1 = run(&storage, &env, &["use", "开发环境"]);
     assert_eq!(sw1.exit_code, exit_code::OK);
+    assert!(sw1.stdout.contains("API_BASE_URL"));
+    assert!(!sw1.stdout.contains("super-secret-token"));
+    assert!(!sw1.stdout.contains("dev_secret_val"));
     assert_eq!(
         env.get_user_str("API_BASE_URL").as_deref(),
-        Some("http://127.0.0.1:8080")
+        Some("http://127.0.0.1:8080/super-secret-token")
     );
-    assert_eq!(env.get_user_str("APP_ENV").as_deref(), Some("dev"));
+    assert_eq!(env.get_user_str("APP_ENV").as_deref(), Some("dev_secret_val"));
 
-    // 4. status & show (defaulting to active profile)
+    // 4. status (text + json) only exposes managed key names, never values
+    let st_text = run(&storage, &env, &["status"]);
+    assert_eq!(st_text.exit_code, exit_code::OK);
+    assert!(st_text.stdout.contains("API_BASE_URL"));
+    assert!(st_text.stdout.contains("APP_ENV"));
+    assert!(!st_text.stdout.contains("super-secret-token"));
+    assert!(!st_text.stdout.contains("original-secret"));
+    assert!(!st_text.stdout.contains("dev_secret_val"));
+
     let st = run(&storage, &env, &["status", "--json"]);
     assert_eq!(st.exit_code, exit_code::OK);
+    assert!(!st.stdout.contains("super-secret-token"));
+    assert!(!st.stdout.contains("original-secret"));
     let st_v: serde_json::Value = serde_json::from_str(&st.stdout).unwrap();
     assert_eq!(st_v["active"], true);
     assert_eq!(st_v["profile_id"], p_dev.id);
-
-    let show_active = run(&storage, &env, &["show"]);
-    assert_eq!(show_active.exit_code, exit_code::OK);
-    assert!(show_active.stdout.contains("开发环境"));
-    assert!(show_active.stdout.contains("APP_ENV=dev"));
+    let managed = st_v["managed_keys"].as_array().unwrap();
+    assert_eq!(managed.len(), 2);
+    assert!(managed.iter().any(|k| k == "API_BASE_URL"));
+    assert!(managed.iter().any(|k| k == "APP_ENV"));
 
     // 5. idempotent switch to same profile
     let sw_same = run(&storage, &env, &["switch", "开发环境", "--json"]);
@@ -263,21 +299,25 @@ fn cli_list_show_switch_status_and_deactivate_flow() {
 
     // 6. switch to 生产环境 by ID prefix (APP_ENV should be removed, API_BASE_URL updated)
     let id_prefix = &p_prod.id[..8];
-    let sw2 = run(&storage, &env, &["apply", id_prefix]);
+    let sw2 = run(&storage, &env, &["apply", id_prefix, "--json"]);
     assert_eq!(sw2.exit_code, exit_code::OK);
+    assert!(!sw2.stdout.contains("prod-secret"));
+    assert!(!sw2.stdout.contains("warn_secret"));
     assert_eq!(
         env.get_user_str("API_BASE_URL").as_deref(),
-        Some("https://api.example.com")
+        Some("https://api.example.com/prod-secret")
     );
     assert_eq!(env.get_user_str("APP_ENV"), None);
-    assert_eq!(env.get_user_str("LOG_LEVEL").as_deref(), Some("warn"));
+    assert_eq!(env.get_user_str("LOG_LEVEL").as_deref(), Some("warn_secret"));
 
-    // 7. deactivate restores original baseline ("http://original") and removes LOG_LEVEL
+    // 7. deactivate restores original baseline ("http://original-secret") and removes LOG_LEVEL
     let off = run(&storage, &env, &["off"]);
     assert_eq!(off.exit_code, exit_code::OK);
+    assert!(!off.stdout.contains("original-secret"));
+    assert!(!off.stdout.contains("prod-secret"));
     assert_eq!(
         env.get_user_str("API_BASE_URL").as_deref(),
-        Some("http://original")
+        Some("http://original-secret")
     );
     assert_eq!(env.get_user_str("LOG_LEVEL"), None);
 
@@ -287,43 +327,94 @@ fn cli_list_show_switch_status_and_deactivate_flow() {
 }
 
 #[test]
+fn cli_supports_english_language_setting() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let mut settings = AppSettings::default();
+    settings.cli_enabled = true;
+    settings.language = Some(Language::En);
+    storage.save_settings(&settings).unwrap();
+
+    let env = MockEnvStore::new();
+    storage
+        .create_profile("Development", "Local dev", "API_TOKEN=secret123", Vec::new())
+        .unwrap();
+
+    let list = run(&storage, &env, &["list"]);
+    assert_eq!(list.exit_code, exit_code::OK);
+    assert!(list.stdout.contains("No active profile"));
+    assert!(!list.stdout.contains("secret123"));
+
+    let sw = run(&storage, &env, &["use", "Development"]);
+    assert_eq!(sw.exit_code, exit_code::OK);
+    assert!(sw.stdout.contains("Switched to profile"));
+    assert!(sw.stdout.contains("API_TOKEN"));
+    assert!(!sw.stdout.contains("secret123"));
+
+    let st = run(&storage, &env, &["status"]);
+    assert_eq!(st.exit_code, exit_code::OK);
+    assert!(st.stdout.contains("Managed keys"));
+    assert!(st.stdout.contains("API_TOKEN"));
+    assert!(!st.stdout.contains("secret123"));
+
+    // Reset global language back to ZhCn for parallel test hygiene
+    set_language(Language::ZhCn);
+}
+
+#[test]
 fn cli_detects_external_conflict_and_supports_keep_external() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
     enable_cli(&storage, true);
     let env = MockEnvStore::new();
-    env.set_user(RegistryValue::new_sz("FOO", "orig_foo"));
-    env.set_user(RegistryValue::new_sz("BAR", "orig_bar"));
+    env.set_user(RegistryValue::new_sz("FOO", "orig_foo_secret"));
+    env.set_user(RegistryValue::new_sz("BAR", "orig_bar_secret"));
 
     storage
-        .create_profile("P1", "", "FOO=p1_foo\nBAR=p1_bar", Vec::new())
+        .create_profile("P1", "", "FOO=p1_foo_secret\nBAR=p1_bar_secret", Vec::new())
         .unwrap();
     storage
-        .create_profile("P2", "", "FOO=p2_foo", Vec::new())
+        .create_profile("P2", "", "FOO=p2_foo_secret", Vec::new())
         .unwrap();
 
     assert_eq!(run(&storage, &env, &["use", "P1"]).exit_code, exit_code::OK);
 
     // Simulate external modification to FOO
-    env.set_user(RegistryValue::new_sz("FOO", "external_value"));
+    env.set_user(RegistryValue::new_sz("FOO", "external_secret_val"));
 
-    // Switching should be blocked with exit_code::CONFLICT_OR_BLOCKED
+    // Switching should be blocked with exit_code::CONFLICT_OR_BLOCKED and show key only (no values!)
     let sw = run(&storage, &env, &["use", "P2"]);
     assert_eq!(sw.exit_code, exit_code::CONFLICT_OR_BLOCKED);
     assert!(sw.stderr.contains("FOO"));
+    assert!(!sw.stderr.contains("external_secret_val"));
+    assert!(!sw.stderr.contains("p1_foo_secret"));
+    assert!(!sw.stderr.contains("orig_foo_secret"));
 
     // Normal deactivate should also be blocked
     let deact = run(&storage, &env, &["deactivate"]);
     assert_eq!(deact.exit_code, exit_code::CONFLICT_OR_BLOCKED);
 
-    // Deactivate with --keep-external should keep FOO="external_value" and restore BAR="orig_bar"
+    // Dry-run keep-external should also only print keys, not values
+    let keep_dry = run(&storage, &env, &["deactivate", "--keep-external", "--dry-run"]);
+    assert_eq!(keep_dry.exit_code, exit_code::OK);
+    assert!(keep_dry.stdout.contains("FOO"));
+    assert!(keep_dry.stdout.contains("BAR"));
+    assert!(!keep_dry.stdout.contains("external_secret_val"));
+    assert!(!keep_dry.stdout.contains("orig_bar_secret"));
+
+    // Deactivate with --keep-external should keep FOO="external_secret_val" and restore BAR="orig_bar_secret"
     let keep = run(&storage, &env, &["deactivate", "--keep-external"]);
     assert_eq!(keep.exit_code, exit_code::OK);
-    assert_eq!(env.get_user_str("FOO").as_deref(), Some("external_value"));
-    assert_eq!(env.get_user_str("BAR").as_deref(), Some("orig_bar"));
+    assert_eq!(
+        env.get_user_str("FOO").as_deref(),
+        Some("external_secret_val")
+    );
+    assert_eq!(env.get_user_str("BAR").as_deref(), Some("orig_bar_secret"));
 }
 
 #[test]
 fn cli_handles_usage_and_lookup_errors() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
     enable_cli(&storage, true);
     let env = MockEnvStore::new();

@@ -42,7 +42,7 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & $makensis /INPUTCHARSET UTF8 installer\switchenv.nsi
-          Compress-Archive -Path target\release\switchenv.exe,target\release\switchenv-cli.exe -DestinationPath dist\SwitchEnv-0.1.0-Portable.zip -Force
+          Compress-Archive -Path target\release\switchenv.exe,target\release\switchenv-cli.exe -DestinationPath dist\SwitchEnv-0.2.0-Portable.zip -Force
           Get-ChildItem dist\* | Format-Table Name, Length, LastWriteTime
 
       - name: Upload build artifacts
