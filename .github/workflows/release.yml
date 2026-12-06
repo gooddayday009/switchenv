@@ -33,7 +33,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Build NSIS single-file installer
+      - name: Build NSIS single-file installer & Portable ZIP
         shell: pwsh
         run: |
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -42,7 +42,8 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           & $makensis /INPUTCHARSET UTF8 installer\switchenv.nsi
-          Get-ChildItem dist\*.exe | Format-Table Name, Length, LastWriteTime
+          Compress-Archive -Path target\release\switchenv.exe,target\release\switchenv-cli.exe -DestinationPath dist\SwitchEnv-0.1.0-Portable.zip -Force
+          Get-ChildItem dist\* | Format-Table Name, Length, LastWriteTime
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -50,6 +51,7 @@ jobs:
           name: SwitchEnv-Windows-x64
           path: |
             dist/SwitchEnv-*-Setup.exe
+            dist/SwitchEnv-*-Portable.zip
             target/release/switchenv.exe
 
       - name: Create GitHub Release
@@ -59,4 +61,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/SwitchEnv-*-Setup.exe
+            dist/SwitchEnv-*-Portable.zip
             target/release/switchenv.exe

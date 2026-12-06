@@ -195,6 +195,14 @@ pub struct PendingDiffState {
     pub summary: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateCheckState {
+    Idle,
+    Checking,
+    Loaded(crate::platform::windows::LatestReleaseInfo),
+    Failed(String),
+}
+
 pub struct SwitchEnvApp {
     pub worker: WorkerHandle,
     pub tray: Option<Arc<WindowsTray>>,
@@ -263,6 +271,8 @@ pub struct SwitchEnvApp {
     pub open_backup_view_dialog: bool,
     pub open_var_form_dialog: bool,
     pub open_direct_env_dialog: bool,
+    pub open_about_dialog: bool,
+    pub update_state: UpdateCheckState,
     pub restore_preview: Option<RestorePreviewData>,
     pub value_detail: Option<ValueDetailState>,
     pub backup_inspect: Option<BackupInspectState>,
@@ -332,6 +342,8 @@ impl SwitchEnvApp {
             open_backup_view_dialog: false,
             open_var_form_dialog: false,
             open_direct_env_dialog: false,
+            open_about_dialog: false,
+            update_state: UpdateCheckState::Idle,
             restore_preview: None,
             value_detail: None,
             backup_inspect: None,
@@ -556,6 +568,10 @@ impl SwitchEnvApp {
                     self.backup_inspect = Some(BackupInspectState { title, payload });
                     self.open_backup_view_dialog = true;
                 }
+                WorkerEvent::UpdateCheckResult(res) => match res {
+                    Ok(info) => self.update_state = UpdateCheckState::Loaded(info),
+                    Err(err) => self.update_state = UpdateCheckState::Failed(err),
+                },
                 WorkerEvent::Error {
                     message,
                     open_window,
@@ -1135,6 +1151,9 @@ impl App for SwitchEnvApp {
         if std::mem::take(&mut self.open_direct_env_dialog) {
             ui.open_dialog("direct_env_dialog");
         }
+        if std::mem::take(&mut self.open_about_dialog) {
+            ui.open_dialog("about_dialog");
+        }
 
         // Handle import/export native file dialog results
         if let Some([path]) = ui.file_dialog_result("import_config_file") {
@@ -1347,6 +1366,7 @@ impl App for SwitchEnvApp {
         views::render_backup_view_dialog(self, ui);
         views::render_var_form_dialog(self, ui);
         views::render_direct_env_dialog(self, ui);
+        views::render_about_dialog(self, ui);
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -1656,16 +1676,36 @@ impl SwitchEnvApp {
                     });
                 });
 
-                // 4. Bottom-pinned "注意事项" button with Info icon
-                if ui
-                    .button("注意事项")
-                    .icon(IconName::Info)
-                    .ghost()
-                    .w_fill()
-                    .clicked()
-                {
-                    self.open_notes_dialog = true;
-                }
+                // 4. Bottom-pinned "注意事项" & "关于" buttons
+                ui.row().w_fill().gap(4).children(|ui| {
+                    if ui
+                        .button("注意事项")
+                        .icon(IconName::Info)
+                        .small()
+                        .ghost()
+                        .w_fill()
+                        .clicked()
+                    {
+                        self.open_notes_dialog = true;
+                    }
+                    if ui
+                        .button("关于")
+                        .icon(IconName::Help)
+                        .small()
+                        .ghost()
+                        .w_fill()
+                        .clicked()
+                    {
+                        self.open_about_dialog = true;
+                        if matches!(
+                            self.update_state,
+                            UpdateCheckState::Idle | UpdateCheckState::Failed(_)
+                        ) {
+                            self.update_state = UpdateCheckState::Checking;
+                            self.worker.send(WorkerCommand::CheckForUpdates);
+                        }
+                    }
+                });
             });
     }
 }

@@ -102,6 +102,7 @@ pub enum WorkerCommand {
         key: String,
     },
     OpenVerificationTerminal,
+    CheckForUpdates,
 }
 
 #[derive(Debug)]
@@ -183,6 +184,7 @@ pub enum WorkerEvent {
         title: String,
         payload: BackupPayload,
     },
+    UpdateCheckResult(Result<crate::platform::windows::LatestReleaseInfo, String>),
     Error {
         message: String,
         open_window: bool,
@@ -217,6 +219,20 @@ impl WorkerHandle {
                 };
 
                 while let Ok(cmd) = cmd_rx.recv() {
+                    if matches!(cmd, WorkerCommand::CheckForUpdates) {
+                        let tx = ev_tx.clone();
+                        let wk = waker_clone.clone();
+                        std::thread::spawn(move || {
+                            let res = crate::platform::windows::fetch_latest_github_release(
+                                "gooddayday009/switchenv",
+                            );
+                            let _ = tx.send(WorkerEvent::UpdateCheckResult(res));
+                            if let Some(ref w) = *wk.lock().unwrap() {
+                                w.wake();
+                            }
+                        });
+                        continue;
+                    }
                     handle_command(cmd, &storage, env.as_ref(), inspector.as_ref(), &send);
                 }
             })
@@ -1262,5 +1278,6 @@ fn handle_command(
                 });
             }
         }
+        WorkerCommand::CheckForUpdates => {}
     }
 }

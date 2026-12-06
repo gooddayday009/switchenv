@@ -3348,3 +3348,155 @@ pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             }
         });
 }
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    const REPO: &str = "gooddayday009/switchenv";
+    const RELEASES_URL: &str = "https://github.com/gooddayday009/switchenv/releases";
+    let current_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let theme = ui.theme();
+    let w = dialog_width(ui, 460.0);
+
+    ui.dialog("about_dialog")
+        .title("关于 SwitchEnv")
+        .children(|ui| {
+            let mut do_recheck = false;
+            let mut open_target: Option<String> = None;
+            let mut do_close = false;
+
+            let is_checking = matches!(app.update_state, crate::ui::UpdateCheckState::Checking);
+
+            ui.column().w(w).gap(12).children(|ui| {
+                // Version summary card
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(8)
+                    .rounded(8)
+                    .border(1, theme.border)
+                    .bg(theme.surface)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("当前版本").muted();
+                            ui.text(&current_ver).mono();
+                            if ui
+                                .button(if is_checking { "检查中…" } else { "重新检查" })
+                                .small()
+                                .ghost()
+                                .disabled(is_checking)
+                                .clicked()
+                            {
+                                do_recheck = true;
+                            }
+                        });
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text("最新稳定版本").muted();
+                            let latest_text = match &app.update_state {
+                                crate::ui::UpdateCheckState::Idle => "--".to_string(),
+                                crate::ui::UpdateCheckState::Checking => "检查中…".to_string(),
+                                crate::ui::UpdateCheckState::Loaded(info) => info.tag_name.clone(),
+                                crate::ui::UpdateCheckState::Failed(_) => "获取失败".to_string(),
+                            };
+                            ui.text(latest_text).mono();
+                        });
+                    });
+
+                // GitHub Releases page link
+                let release_page = match &app.update_state {
+                    crate::ui::UpdateCheckState::Loaded(info) => info.html_url.clone(),
+                    _ => RELEASES_URL.to_string(),
+                };
+                ui.row().w_fill().items_center().children(|ui| {
+                    if ui
+                        .button(format!("GitHub 发布页面 · {}", REPO))
+                        .icon(IconName::ExternalLink)
+                        .ghost()
+                        .clicked()
+                    {
+                        open_target = Some(release_page.clone());
+                    }
+                });
+
+                // Update status description
+                match &app.update_state {
+                    crate::ui::UpdateCheckState::Idle => {
+                        ui.text("点击「重新检查」获取最新稳定版本信息。").muted();
+                    }
+                    crate::ui::UpdateCheckState::Checking => {
+                        ui.text("正在检查 GitHub 最新稳定版本…").muted();
+                    }
+                    crate::ui::UpdateCheckState::Loaded(info) => {
+                        let has_newer = match (
+                            parse_semver(&current_ver),
+                            parse_semver(&info.tag_name),
+                        ) {
+                            (Some(cur), Some(lat)) => lat > cur,
+                            _ => info.tag_name != current_ver,
+                        };
+                        if has_newer {
+                            ui.text(format!(
+                                "发现新版本 {}，可点击下方按钮下载更新",
+                                info.tag_name
+                            ))
+                            .text_color(theme.accent);
+                        } else {
+                            ui.text("当前已是最新版本，可重新下载安装包");
+                        }
+                    }
+                    crate::ui::UpdateCheckState::Failed(err) => {
+                        ui.text(err).text_color(theme.danger).w_fill();
+                    }
+                }
+
+                // Download buttons
+                let (installer_url, portable_url) = match &app.update_state {
+                    crate::ui::UpdateCheckState::Loaded(info) => (
+                        info.installer_url
+                            .clone()
+                            .unwrap_or_else(|| info.html_url.clone()),
+                        info.portable_zip_url
+                            .clone()
+                            .unwrap_or_else(|| info.html_url.clone()),
+                    ),
+                    _ => (RELEASES_URL.to_string(), RELEASES_URL.to_string()),
+                };
+
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui.button("下载安装包").clicked() {
+                        open_target = Some(installer_url);
+                    }
+                    if ui.button("下载便携 ZIP").clicked() {
+                        open_target = Some(portable_url);
+                    }
+                });
+
+                // Footer close button
+                ui.row().w_fill().children(|ui| {
+                    ui.spacer();
+                    if ui.button("关闭").clicked() {
+                        do_close = true;
+                    }
+                });
+            });
+
+            if do_recheck {
+                app.update_state = crate::ui::UpdateCheckState::Checking;
+                app.worker.send(WorkerCommand::CheckForUpdates);
+            }
+            if let Some(url) = open_target {
+                crate::platform::windows::open_url(&url);
+            }
+            if do_close {
+                ui.close_dialog("about_dialog");
+            }
+        });
+}

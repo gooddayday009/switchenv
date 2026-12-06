@@ -1028,6 +1028,108 @@ pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct LatestReleaseInfo {
+    pub tag_name: String,
+    pub html_url: String,
+    pub installer_url: Option<String>,
+    pub portable_zip_url: Option<String>,
+}
+
+/// Open a URL in the user's default browser via ShellExecuteW.
+pub fn open_url(url: &str) {
+    unsafe {
+        let verb = to_wide_nul("open");
+        let target = to_wide_nul(url);
+        let _ = ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            None,
+            None,
+            SW_SHOW,
+        );
+    }
+}
+
+/// Fetch the latest GitHub release metadata using Windows built-in curl.exe (no console window).
+pub fn fetch_latest_github_release(repo: &str) -> Result<LatestReleaseInfo, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let output = std::process::Command::new("curl.exe")
+        .args([
+            "-sSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: SwitchEnv",
+            &api_url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("无法调用网络请求：{}", e))?;
+
+    if !output.status.success() {
+        return Err("检查更新失败，请检查网络连接".to_string());
+    }
+
+    let body = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "解析 GitHub 版本信息失败".to_string())?;
+
+    let Some(tag_name) = json.get("tag_name").and_then(|v| v.as_str()) else {
+        if let Some(msg) = json.get("message").and_then(|v| v.as_str()) {
+            if msg.contains("Not Found") {
+                return Err("仓库尚未发布稳定版本".to_string());
+            }
+            return Err(format!("GitHub API 返回：{}", msg));
+        }
+        return Err("未找到已发布的稳定版本".to_string());
+    };
+
+    let html_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://github.com/{}/releases", repo));
+
+    let mut installer_url = None;
+    let mut portable_zip_url = None;
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Some(url) = dl {
+                if name.ends_with(".exe") && name.contains("setup") {
+                    installer_url = Some(url);
+                } else if name.ends_with(".zip") {
+                    portable_zip_url = Some(url);
+                } else if name.ends_with(".exe") && portable_zip_url.is_none() {
+                    portable_zip_url = Some(url);
+                }
+            }
+        }
+    }
+
+    Ok(LatestReleaseInfo {
+        tag_name: tag_name.to_string(),
+        html_url,
+        installer_url,
+        portable_zip_url,
+    })
+}
+
 // ============================================================================
 // 5. System Tray (Shell_NotifyIconW + hidden HWND + TaskbarCreated)
 // ============================================================================
