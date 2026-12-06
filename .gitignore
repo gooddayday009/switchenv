@@ -1,4 +1,5 @@
 /target/
+/dist/
 /design/
 *.pdb
 *.log

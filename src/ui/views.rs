@@ -17,7 +17,11 @@ const VALUE_COLLAPSE_CHARS: usize = 140;
 const PATH_COLLAPSE_ITEMS: usize = 3;
 
 fn dialog_width(ui: &Ui<'_>, max_w: f32) -> f32 {
-    (ui.window_size().0 - 48.0).clamp(300.0, max_w)
+    // cpui::Dialog panel outer width is min(512, window_w - 32) with padding spacing * 2.5 per side.
+    let outer = 512.0_f32.min(ui.window_size().0 - 32.0).max(240.0);
+    let pad = ui.theme().spacing * 5.0;
+    let inner = (outer - pad).max(200.0);
+    inner.min(max_w)
 }
 
 fn truncate_value_preview(val: &str) -> (String, bool) {
@@ -140,17 +144,18 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 open: true,
                 ..Default::default()
             };
+            app.open_var_form_dialog = true;
         }
 
         let (preview_label, preview_disabled, is_conflict_action) =
             if has_conflicts && is_active {
                 ("处理外部冲突", false, true)
             } else if needs_reapply {
-                ("预览并重新应用", dirty || app.var_form.open, false)
+                ("预览并重新应用", dirty, false)
             } else if is_up_to_date_active {
                 ("已生效", true, false)
             } else {
-                ("预览并切换", dirty || app.var_form.open, false)
+                ("预览并切换", dirty, false)
             };
 
         let preview_btn = ui
@@ -184,7 +189,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.spacer();
                 render_mode_switch(app, ui);
             });
-            ui.row().w_fill().center().gap(6).children(|ui| {
+            ui.row().w_fill().items_center().gap(6).children(|ui| {
                 render_action_buttons(app, ui);
             });
         });
@@ -217,100 +222,6 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         if ui.button("放弃改动").small().ghost().clicked() {
                             app.discard_selected_draft();
                         }
-                    });
-            }
-
-            // Inline Add / Edit Variable Form
-            if app.var_form.open {
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(8)
-                    .rounded(6)
-                    .border(1, theme.border)
-                    .bg(theme.surface)
-                    .children(|ui| {
-                        if compact {
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                ui.text("变量名").muted();
-                                ui.text_input(&mut app.var_form.key)
-                                    .placeholder("APP_MODE")
-                                    .w_fill();
-                                ui.text("操作").muted();
-                                ui.select(
-                                    &mut app.var_form.op,
-                                    &[
-                                        (VarOp::Set, "设置值"),
-                                        (VarOp::Unset, "移除用户值"),
-                                    ],
-                                )
-                                .w_fill();
-                                ui.text("变量值").muted();
-                                ui.text_input(&mut app.var_form.value)
-                                    .placeholder("development")
-                                    .w_fill()
-                                    .disabled(app.var_form.op == VarOp::Unset);
-                            });
-                        } else {
-                            ui.row().w_fill().gap(8).children(|ui| {
-                                ui.column().w(200).gap(4).children(|ui| {
-                                    ui.text("变量名").muted();
-                                    ui.text_input(&mut app.var_form.key)
-                                        .placeholder("APP_MODE")
-                                        .w_fill();
-                                });
-                                ui.column().w(140).gap(4).children(|ui| {
-                                    ui.text("操作").muted();
-                                    ui.select(
-                                        &mut app.var_form.op,
-                                        &[
-                                            (VarOp::Set, "设置值"),
-                                            (VarOp::Unset, "移除用户值"),
-                                        ],
-                                    )
-                                    .w_fill();
-                                });
-                                ui.column().w_fill().min_w(0).gap(4).children(|ui| {
-                                    ui.text("变量值").muted();
-                                    ui.text_input(&mut app.var_form.value)
-                                        .placeholder("development")
-                                        .w_fill()
-                                        .disabled(app.var_form.op == VarOp::Unset);
-                                });
-                            });
-                        }
-
-                        if let Some(err) = app.var_form.error.clone() {
-                            let show_path_link = app.var_form.show_path_link;
-                            let mut open_path = false;
-                            ui.row().w_fill().gap(8).center().children(|ui| {
-                                ui.text(&err).text_color(theme.danger);
-                                if show_path_link {
-                                    if ui.button("打开 Path 编辑器").small().clicked() {
-                                        open_path = true;
-                                    }
-                                }
-                            });
-                            if open_path {
-                                app.var_form = VarFormState::default();
-                                app.open_path_editor();
-                            }
-                        }
-
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            if app.var_form.editing_original_key.is_some() {
-                                if ui.button("移出方案").danger().small().clicked() {
-                                    app.apply_var_form_delete();
-                                }
-                            }
-                            ui.spacer();
-                            if ui.button("取消").small().clicked() {
-                                app.var_form = VarFormState::default();
-                            }
-                            if ui.button("保存变量").primary().small().clicked() {
-                                app.apply_var_form_save();
-                            }
-                        });
                     });
             }
 
@@ -365,7 +276,11 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     .border(1, theme.border)
                                     .children(|ui| {
                                         ui.column().w(key_col_w).min_w(0).children(|ui| {
-                                            ui.text(act.key()).mono().w_fill().selectable();
+                                            ui.text(act.key())
+                                                .mono()
+                                                .truncate()
+                                                .w_fill()
+                                                .selectable();
                                         });
                                         ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                                             match act {
@@ -375,6 +290,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                     ui.text(&preview)
                                                         .mono()
                                                         .muted()
+                                                        .truncate()
                                                         .w_fill()
                                                         .selectable();
                                                     if truncated {
@@ -391,7 +307,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                     }
                                                 }
                                                 VarAction::Unset { .. } => {
-                                                    ui.badge("移除用户值").danger();
+                                                    ui.badge("删除").danger();
                                                 }
                                             }
                                         });
@@ -421,7 +337,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .border(1, theme.border)
                                 .children(|ui| {
                                     ui.column().w(key_col_w).gap(4).children(|ui| {
-                                        ui.row().gap(4).center().children(|ui| {
+                                        ui.row().gap(4).items_center().children(|ui| {
                                             ui.text("PATH").mono();
                                             if !very_narrow {
                                                 ui.badge("用户前置").warning();
@@ -431,7 +347,12 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     ui.column().w_fill().min_w(0).gap(2).children(|ui| {
                                         for seg in profile.path_entries.iter().take(PATH_COLLAPSE_ITEMS)
                                         {
-                                            ui.text(seg).mono().muted().w_fill().selectable();
+                                            ui.text(seg)
+                                                .mono()
+                                                .muted()
+                                                .truncate()
+                                                .w_fill()
+                                                .selectable();
                                         }
                                         if profile.path_entries.len() > PATH_COLLAPSE_ITEMS {
                                             if ui
@@ -497,6 +418,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                             };
                         }
                     }
+                    app.open_var_form_dialog = true;
                 }
             }
         }
@@ -559,7 +481,7 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         profile.path_entries.join(" ; ")
                     )
                 };
-                ui.text(summary).muted().w_fill().selectable();
+                ui.text(summary).muted().truncate().w_fill().selectable();
             });
             if ui
                 .button("编辑 Path")
@@ -583,15 +505,66 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         .map(|p| p.name.clone())
         .unwrap_or_default();
 
-    // Exact prototype heading & description
-    ui.column().gap(4).children(|ui| {
-        ui.heading(format!("{} · 编辑 Path", profile_name));
-        ui.text("配置用户 Path 前置目录并校验目录安全与命令命中顺序")
-            .muted();
+    // Compute save-gate status upfront so top-right action buttons can use it
+    let (mut blocked_total, length_error) = app
+        .path_preview
+        .as_ref()
+        .map(|p| {
+            let blocked = p
+                .validations
+                .iter()
+                .filter(|v| matches!(v.status, PathEntryStatus::Blocked { .. }))
+                .count();
+            (blocked, p.length_error.clone())
+        })
+        .unwrap_or((0, None));
+    if length_error.is_some() {
+        blocked_total = blocked_total.max(1);
+    }
+
+    // Header: Title + concise priority hint on the left, Back / Save in top-right
+    let mut go_back = false;
+    let mut do_save = false;
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+            ui.heading(format!("{} · 编辑 Path", profile_name));
+            ui.text("仅前置到用户 Path（生效顺序：系统 → 方案前置 → 用户）")
+                .muted()
+                .truncate()
+                .w_fill();
+        });
+        if ui.button("返回方案").small().clicked() {
+            go_back = true;
+        }
+        if ui
+            .button("保存 Path 配置")
+            .primary()
+            .small()
+            .disabled(blocked_total > 0)
+            .clicked()
+        {
+            do_save = true;
+        }
     });
 
-    ui.alert("仅修改当前用户 Path（前置顺序）。Windows 有效顺序始终为：系统级 Path → 方案前置目录 → 原有用户级 Path。")
-        .primary();
+    if go_back {
+        app.view = WorkspaceView::ProfileEditor;
+        return;
+    }
+    if do_save {
+        app.save_path_draft();
+        return;
+    }
+
+    if let Some(ref len_err) = length_error {
+        ui.alert(len_err).danger();
+    } else if blocked_total > 0 {
+        ui.alert(format!(
+            "存在 {} 项目录校验未通过，修正后才能保存。",
+            blocked_total
+        ))
+        .danger();
+    }
 
     // Handle folder picker result
     if let Some([folder]) = ui.file_dialog_result("pick_path_folder") {
@@ -603,9 +576,9 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         });
     }
 
-    // Section 1 heading + [列表] [文本] mode switch
-    ui.row().w_fill().center().gap(8).children(|ui| {
-        ui.text("1. 配置并排序前置目录");
+    // Toolbar: Prepend directories count + [列表] [文本] mode switch
+    ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.text("前置目录");
         ui.text(format!("{} 项", app.path_draft.len())).muted();
         ui.spacer();
         ui.row()
@@ -655,7 +628,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         FileDialog::open_folder().title("选择要前置到用户 Path 的本地目录"),
                     );
                 }
-                if ui.button("添加目录").icon(IconName::Plus).clicked() || enter_add {
+                if ui.button("添加").icon(IconName::Plus).clicked() || enter_add {
                     let trimmed = app.path_input.trim().to_string();
                     if !trimmed.is_empty() {
                         app.path_draft.push(trimmed);
@@ -676,7 +649,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .rounded(6)
                     .border(1, theme.border)
                     .children(|ui| {
-                        ui.text("尚未添加前置目录。可输入本地路径或点击「选择文件夹…」添加。")
+                        ui.text("尚未添加前置目录，可输入路径或点击「选择文件夹…」。")
                             .muted();
                     });
             } else {
@@ -703,21 +676,22 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     ui.key(("path_entry", i), |ui| {
                         ui.row()
                             .w_fill()
-                            .p(8)
+                            .px(10)
+                            .py(6)
                             .gap(8)
                             .rounded(6)
                             .border(1, item_border)
-                            .center()
+                            .items_center()
                             .children(|ui| {
-                                ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-                                    ui.row().w_fill().gap(6).center().children(|ui| {
-                                        ui.text(&entry).mono().w_fill().selectable();
+                                ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        ui.text(&entry).mono().truncate().w_fill().selectable();
                                         match status {
                                             Some(PathEntryStatus::Valid { .. }) => {
                                                 ui.badge("通过").success();
                                             }
                                             Some(PathEntryStatus::Duplicate { .. }) => {
-                                                ui.badge("提示").warning();
+                                                ui.badge("重复").warning();
                                             }
                                             Some(PathEntryStatus::Blocked { .. }) => {
                                                 ui.badge("阻止").danger();
@@ -728,11 +702,6 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                         }
                                     });
                                     match status {
-                                        Some(PathEntryStatus::Valid { .. }) => {
-                                            ui.text("本地固定卷真实目录，权限检查通过。")
-                                                .muted()
-                                                .w_fill();
-                                        }
                                         Some(PathEntryStatus::Duplicate { ref reason, .. }) => {
                                             ui.text(reason).muted().w_fill().selectable();
                                         }
@@ -742,7 +711,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                                 .w_fill()
                                                 .selectable();
                                         }
-                                        None => {}
+                                        _ => {}
                                     }
                                 });
 
@@ -768,7 +737,14 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 {
                                     action_move = Some((i, 1));
                                 }
-                                if ui.button("移除").small().ghost().clicked() {
+                                if ui
+                                    .button("删除")
+                                    .icon(IconName::Trash)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
                                     action_remove = Some(i);
                                 }
                             });
@@ -794,13 +770,11 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             }
         }
         PathEditMode::Text => {
-            ui.text("每行输入一个本地目录路径，顺序即用户 Path 前置优先级；以 # 开头为注释")
-                .muted();
             let resp = ui
                 .textarea(&mut app.path_text_draft)
                 .multiline(6)
                 .w_fill()
-                .placeholder("D:\\Tools\\jdk-21\\bin\nD:\\开发工具\\node-20");
+                .placeholder("每行一个本地目录，顺序即前置优先级，# 开头为注释");
             if resp.changed() {
                 app.sync_path_text_to_list();
             }
@@ -823,7 +797,7 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 })
                 .unwrap_or((0, 0));
 
-            ui.row().w_fill().center().gap(8).children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
                 if ui.button("# 切换注释").small().clicked() {
                     app.toggle_path_text_comments();
                 }
@@ -831,16 +805,15 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 let status_str = if app.path_draft.is_empty() {
                     "当前无前置目录".to_string()
                 } else if blocked_count > 0 {
-                    format!("解析 {} 项 · {} 项被阻止", app.path_draft.len(), blocked_count)
+                    format!("{} 项 · {} 项被阻止", app.path_draft.len(), blocked_count)
                 } else if warn_count > 0 {
-                    format!("解析 {} 项 · {} 项重复提示", app.path_draft.len(), warn_count)
+                    format!("{} 项 · {} 项重复", app.path_draft.len(), warn_count)
                 } else {
-                    format!("解析 {} 项 · 全部校验通过", app.path_draft.len())
+                    format!("{} 项 · 校验通过", app.path_draft.len())
                 };
                 ui.text(status_str).muted();
             });
 
-            // Live issue list in text mode (matching prototype data-path-text-issues)
             if let Some(ref preview) = app.path_preview {
                 for v in &preview.validations {
                     match &v.status {
@@ -852,8 +825,8 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .rounded(6)
                                 .border(1, theme.danger)
                                 .children(|ui| {
-                                    ui.row().gap(6).center().children(|ui| {
-                                        ui.text(&v.raw).mono().w_fill().selectable();
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.text(&v.raw).mono().truncate().w_fill().selectable();
                                         ui.badge("阻止").danger();
                                     });
                                     ui.text(reason).text_color(theme.danger).w_fill().selectable();
@@ -867,9 +840,9 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 .rounded(6)
                                 .border(1, theme.warning)
                                 .children(|ui| {
-                                    ui.row().gap(6).center().children(|ui| {
-                                        ui.text(&v.raw).mono().w_fill().selectable();
-                                        ui.badge("提示").warning();
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.text(&v.raw).mono().truncate().w_fill().selectable();
+                                        ui.badge("重复").warning();
                                     });
                                     ui.text(reason).muted().w_fill().selectable();
                                 });
@@ -881,159 +854,146 @@ pub fn render_path_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         }
     }
 
-    // Section 2 & 3: Effective Path Segments & Command Hit Preview
-    let mut blocked_total = 0usize;
+    // Collapsible previews (collapsed by default so the editor stays concise)
     if let Some(ref preview) = app.path_preview {
-        blocked_total = preview
-            .validations
+        let changed_hits = preview
+            .command_hits
             .iter()
-            .filter(|v| matches!(v.status, PathEntryStatus::Blocked { .. }))
+            .filter(|h| h.changed || h.system_shadows_new)
             .count();
 
-        if let Some(ref len_err) = preview.length_error {
-            blocked_total = blocked_total.max(1);
-            ui.alert(len_err).danger();
-        }
+        let hit_title = if changed_hits > 0 {
+            format!("常用命令命中预览（{} 项变化/受系统级遮蔽）", changed_hits)
+        } else if preview.command_hits.is_empty() {
+            "常用命令命中预览（未检测到常见命令）".to_string()
+        } else {
+            format!("常用命令命中预览（{} 项 · 无变化）", preview.command_hits.len())
+        };
 
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(8)
-            .rounded(6)
-            .border(1, theme.border)
-            .bg(theme.surface)
+        ui.collapsible(hit_title)
+            .default_open(changed_hits > 0)
             .children(|ui| {
-                ui.text("2. 有效 Path 顺序预览");
-                ui.text("系统级 Path（只读 · 最高优先级）").muted();
-                if preview.system_entries.is_empty() {
-                    ui.text("   无").muted();
-                } else {
-                    for e in preview.system_entries.iter().take(8) {
-                        ui.text(format!(
-                            "   • {}",
-                            if e.is_empty() { "（保留原空条目）" } else { e }
-                        ))
-                        .mono()
-                        .muted()
-                        .w_fill()
-                        .selectable();
+                ui.column().w_fill().gap(4).children(|ui| {
+                    if preview.command_hits.is_empty() {
+                        ui.text("未在可解析 Path 中检测到常见开发命令。").muted();
+                    } else {
+                        for hit in &preview.command_hits {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(8)
+                                .rounded(5)
+                                .border(1, theme.border)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.column().w(68).children(|ui| {
+                                        ui.text(&hit.command).mono().truncate().selectable();
+                                    });
+                                    if hit.changed {
+                                        ui.badge("变化").primary();
+                                    } else if hit.system_shadows_new {
+                                        ui.badge("系统级优先").warning();
+                                    } else {
+                                        ui.badge("无变化");
+                                    }
+                                    let detail = if hit.changed {
+                                        format!(
+                                            "{} → {}",
+                                            hit.before_hit.as_deref().unwrap_or("未命中"),
+                                            hit.after_hit.as_deref().unwrap_or("未命中")
+                                        )
+                                    } else {
+                                        hit.after_hit
+                                            .as_deref()
+                                            .unwrap_or("未命中")
+                                            .to_string()
+                                    };
+                                    ui.text(detail)
+                                        .mono()
+                                        .muted()
+                                        .truncate()
+                                        .w_fill()
+                                        .selectable();
+                                });
+                        }
                     }
-                    if preview.system_entries.len() > 8 {
-                        ui.text(format!("   … 及其他 {} 项", preview.system_entries.len() - 8))
-                            .muted();
-                    }
-                }
+                });
+            });
 
-                ui.text("方案新增前置（本次生效项）").muted();
-                if preview.effective_prepend.is_empty() {
-                    ui.text("   • 无新增有效前置目录").muted();
-                } else {
-                    for e in &preview.effective_prepend {
-                        ui.text(format!("   + {}", e))
+        let order_title = format!(
+            "有效 Path 顺序预览（系统 {} · 前置 {} · 用户 {}）",
+            preview.system_entries.len(),
+            preview.effective_prepend.len(),
+            preview.user_entries.len()
+        );
+        ui.collapsible(order_title).children(|ui| {
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(6)
+                .rounded(6)
+                .border(1, theme.border)
+                .bg(theme.surface)
+                .children(|ui| {
+                    ui.text("系统级 Path（只读）").muted();
+                    if preview.system_entries.is_empty() {
+                        ui.text("  无").muted();
+                    } else {
+                        for e in preview.system_entries.iter().take(8) {
+                            ui.text(format!(
+                                "  • {}",
+                                if e.is_empty() { "（空条目）" } else { e }
+                            ))
                             .mono()
-                            .text_color(theme.accent)
+                            .muted()
+                            .truncate()
                             .w_fill()
                             .selectable();
+                        }
+                        if preview.system_entries.len() > 8 {
+                            ui.text(format!("  … 及其他 {} 项", preview.system_entries.len() - 8))
+                                .muted();
+                        }
                     }
-                }
 
-                ui.text("原有用户级 Path（只读 · 保留原条目与顺序）").muted();
-                if preview.user_entries.is_empty() {
-                    ui.text("   无").muted();
-                } else {
-                    for e in preview.user_entries.iter().take(8) {
-                        ui.text(format!(
-                            "   • {}",
-                            if e.is_empty() { "（保留原空条目）" } else { e }
-                        ))
-                        .mono()
-                        .muted()
-                        .w_fill()
-                        .selectable();
+                    ui.text("方案前置（本次生效）").muted();
+                    if preview.effective_prepend.is_empty() {
+                        ui.text("  无").muted();
+                    } else {
+                        for e in &preview.effective_prepend {
+                            ui.text(format!("  + {}", e))
+                                .mono()
+                                .text_color(theme.accent)
+                                .truncate()
+                                .w_fill()
+                                .selectable();
+                        }
                     }
-                    if preview.user_entries.len() > 8 {
-                        ui.text(format!("   … 及其他 {} 项", preview.user_entries.len() - 8))
-                            .muted();
-                    }
-                }
-            });
 
-        // Section 3: Command hit change preview
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.row().w_fill().center().children(|ui| {
-                ui.text("3. 常用命令命中变化预览");
-                ui.spacer();
-                ui.text("仅静态检查候选顺序，不执行程序").muted();
-            });
-            if !preview.unresolved_existing_entries.is_empty() {
-                ui.text(format!(
-                    "提示：有 {} 个现有条目含未展开引用或无法解析，静态命中分析仅覆盖可解析目录。",
-                    preview.unresolved_existing_entries.len()
-                ))
-                .muted();
-            }
-            if preview.command_hits.is_empty() {
-                ui.text("未在可解析 Path 中检测到常见开发命令。").muted();
-            } else {
-                for hit in &preview.command_hits {
-                    ui.row()
-                        .w_fill()
-                        .p(8)
-                        .gap(8)
-                        .rounded(5)
-                        .border(1, theme.border)
-                        .center()
-                        .children(|ui| {
-                            ui.text(&hit.command).mono().selectable();
-                            if hit.changed {
-                                ui.badge("命中变化").primary();
-                            } else if hit.system_shadows_new {
-                                ui.badge("系统级优先（未改变）").warning();
-                            } else {
-                                ui.badge("无变化");
-                            }
-                            ui.spacer();
-                            let detail = if hit.changed {
-                                format!(
-                                    "{} → {}",
-                                    hit.before_hit.as_deref().unwrap_or("未命中"),
-                                    hit.after_hit.as_deref().unwrap_or("未命中")
-                                )
-                            } else {
-                                hit.after_hit
-                                    .as_deref()
-                                    .unwrap_or("未命中")
-                                    .to_string()
-                            };
-                            ui.text(detail).mono().muted().selectable();
-                        });
-                }
-            }
+                    ui.text("原有用户级 Path（只读）").muted();
+                    if preview.user_entries.is_empty() {
+                        ui.text("  无").muted();
+                    } else {
+                        for e in preview.user_entries.iter().take(8) {
+                            ui.text(format!(
+                                "  • {}",
+                                if e.is_empty() { "（空条目）" } else { e }
+                            ))
+                            .mono()
+                            .muted()
+                            .truncate()
+                            .w_fill()
+                            .selectable();
+                        }
+                        if preview.user_entries.len() > 8 {
+                            ui.text(format!("  … 及其他 {} 项", preview.user_entries.len() - 8))
+                                .muted();
+                        }
+                    }
+                });
         });
     }
-
-    // Footer with save gate matching prototype lines 1939-1947
-    ui.row().w_fill().center().gap(8).children(|ui| {
-        if blocked_total > 0 {
-            ui.text(format!(
-                "存在 {} 项目录校验未通过，修正后才能保存。",
-                blocked_total
-            ))
-            .text_color(theme.danger);
-        }
-        ui.spacer();
-        if ui.button("返回方案").clicked() {
-            app.view = WorkspaceView::ProfileEditor;
-        }
-        if ui
-            .button("保存 Path 配置")
-            .primary()
-            .disabled(blocked_total > 0)
-            .clicked()
-        {
-            app.save_path_draft();
-        }
-    });
 }
 
 // ============================================================================
@@ -1455,13 +1415,18 @@ pub fn render_conflict_resolution(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                         .border(1, theme.border)
                         .children(|ui| {
                             ui.column().w(150).min_w(0).children(|ui| {
-                                ui.text(&r.key).mono().w_fill().selectable();
+                                ui.text(&r.key).mono().truncate().w_fill().selectable();
                             });
                             ui.column().w_fill().min_w(0).children(|ui| {
-                                ui.text(&r.actual).mono().w_fill().selectable();
+                                ui.text(&r.actual).mono().truncate().w_fill().selectable();
                             });
                             ui.column().w_fill().min_w(0).children(|ui| {
-                                ui.text(&r.expected).mono().muted().w_fill().selectable();
+                                ui.text(&r.expected)
+                                    .mono()
+                                    .muted()
+                                    .truncate()
+                                    .w_fill()
+                                    .selectable();
                             });
                             ui.column().w(180).min_w(0).children(|ui| {
                                 ui.text(&r.resolution).w_fill();
@@ -1496,7 +1461,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().gap(4).children(|ui| {
-        ui.heading("当前应用的 Env");
+        ui.heading("系统Env");
         ui.text("查看新进程生效环境；在「系统级」或「用户级」页可直接新增、修改或删除变量")
             .muted();
     });
@@ -1568,6 +1533,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     reg_type: RegType::Sz,
                     error: None,
                 };
+                app.open_direct_env_dialog = true;
             }
         }
         if ui
@@ -1599,15 +1565,15 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     if compact {
         ui.column().w_fill().gap(8).children(|ui| {
-            ui.row().w_fill().center().children(|ui| {
+            ui.row().w_fill().items_center().children(|ui| {
                 render_env_tabs(app, ui);
             });
-            ui.row().w_fill().center().gap(6).children(|ui| {
+            ui.row().w_fill().items_center().gap(6).children(|ui| {
                 render_env_actions(app, ui);
             });
         });
     } else {
-        ui.row().w_fill().center().gap(8).children(|ui| {
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
             render_env_tabs(app, ui);
             ui.spacer();
             render_env_actions(app, ui);
@@ -1625,11 +1591,27 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .rounded(6)
                 .border(1, theme.border)
                 .bg(theme.surface)
-                .center()
+                .items_center()
                 .children(|ui| {
                     ui.badge("管理员模式").success();
                     ui.text("当前具备管理员权限，可直接修改系统级环境变量（HKLM）。")
-                        .muted();
+                        .muted()
+                        .w_fill();
+                });
+        } else if compact {
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(8)
+                .rounded(6)
+                .border(1, theme.warning)
+                .children(|ui| {
+                    ui.text("修改系统级环境变量（HKLM）需要管理员权限。")
+                        .w_fill()
+                        .selectable();
+                    if ui.button("以管理员身份重启").primary().small().clicked() {
+                        do_relaunch = true;
+                    }
                 });
         } else {
             ui.row()
@@ -1640,8 +1622,9 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 .border(1, theme.warning)
                 .center()
                 .children(|ui| {
-                    ui.text("修改系统级环境变量（HKLM）需要管理员权限。");
-                    ui.spacer();
+                    ui.text("修改系统级环境变量（HKLM）需要管理员权限。")
+                        .w_fill()
+                        .selectable();
                     if ui.button("以管理员身份重启").primary().small().clicked() {
                         do_relaunch = true;
                     }
@@ -1649,111 +1632,6 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         }
         if do_relaunch {
             app.trigger_relaunch_as_admin(ui);
-        }
-    }
-
-    // Inline Direct System/User Variable Editor Form
-    if app.direct_env_form.open {
-        let is_edit = app.direct_env_form.original_key.is_some();
-        let is_path = app.direct_env_form.key.trim().eq_ignore_ascii_case("PATH");
-        let scope_label = app.direct_env_form.scope.label();
-        let mut do_save = false;
-        let mut do_delete = false;
-        let mut do_cancel = false;
-
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(8)
-            .rounded(6)
-            .border(1, theme.accent)
-            .bg(theme.surface)
-            .children(|ui| {
-                ui.row().w_fill().center().gap(8).children(|ui| {
-                    ui.text(format!(
-                        "{}{}变量",
-                        if is_edit { "编辑" } else { "新增" },
-                        scope_label
-                    ));
-                    if app.direct_env_form.scope == EnvScope::System {
-                        ui.badge("HKLM 系统作用域").warning();
-                    } else {
-                        ui.badge("HKCU 用户作用域").primary();
-                    }
-                });
-
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.column().w(220).gap(4).children(|ui| {
-                        ui.text("变量名").muted();
-                        ui.text_input(&mut app.direct_env_form.key)
-                            .placeholder("例如：JAVA_HOME")
-                            .w_fill();
-                    });
-                    ui.column().w(160).gap(4).children(|ui| {
-                        ui.text("注册表类型").muted();
-                        ui.select(
-                            &mut app.direct_env_form.reg_type,
-                            &[
-                                (RegType::Sz, "REG_SZ (文本)"),
-                                (RegType::ExpandSz, "REG_EXPAND_SZ (可展开)"),
-                            ],
-                        )
-                        .w_fill();
-                    });
-                });
-
-                ui.column().w_fill().gap(4).children(|ui| {
-                    if is_path {
-                        ui.text("变量值（可每行一个目录，或用分号 ; 分隔；保存时自动以分号合并）")
-                            .muted();
-                        ui.textarea(&mut app.direct_env_form.value)
-                            .multiline(6)
-                            .w_fill();
-                    } else {
-                        ui.text("变量值").muted();
-                        ui.text_input(&mut app.direct_env_form.value)
-                            .placeholder("输入变量值")
-                            .w_fill();
-                    }
-                });
-
-                if let Some(ref err) = app.direct_env_form.error {
-                    ui.text(err).text_color(theme.danger);
-                }
-
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if is_edit {
-                        if ui
-                            .button(format!("删除{}变量", scope_label))
-                            .icon(IconName::Trash)
-                            .danger()
-                            .small()
-                            .clicked()
-                        {
-                            do_delete = true;
-                        }
-                    }
-                    ui.spacer();
-                    if ui.button("取消").small().clicked() {
-                        do_cancel = true;
-                    }
-                    if ui
-                        .button(format!("保存并写入{}", scope_label))
-                        .primary()
-                        .small()
-                        .clicked()
-                    {
-                        do_save = true;
-                    }
-                });
-            });
-
-        if do_cancel {
-            app.direct_env_form = DirectEnvFormState::default();
-        } else if do_delete {
-            app.apply_direct_env_delete();
-        } else if do_save {
-            app.apply_direct_env_save();
         }
     }
 
@@ -1780,12 +1658,17 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         .collect();
 
     ui.row().w_fill().center().gap(8).children(|ui| {
-        ui.text_input(&mut app.env_search)
+        let search = ui
+            .text_input(&mut app.env_search)
             .icon(IconName::Search)
             .placeholder("筛选变量名或值...")
-            .w(280)
             .small();
-        ui.spacer();
+        if compact {
+            search.w_fill();
+        } else {
+            search.w(280);
+            ui.spacer();
+        }
         let count_text = if q.is_empty() {
             format!("{} 项", total_all.unwrap_or(0))
         } else {
@@ -1801,38 +1684,36 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     let mut edit_target: Option<(EnvScope, String, String, RegType)> = None;
     let mut detail_target: Option<ValueDetailState> = None;
-    let env_key_w = if very_narrow {
-        110.0
-    } else if compact {
-        145.0
-    } else {
-        200.0
-    };
+    let env_key_w = if very_narrow { 120.0 } else { 220.0 };
     let env_act_w = if editable_scope.is_some() { 112.0 } else { 52.0 };
 
-    // Clean 2-column (变量名 | 值) + 操作 column (responsive widths)
+    // Responsive layout:
+    // - Compact/small screen (<780px): 2-row card per item (top: Key + actions, bottom: full-width wrapped Value)
+    // - Wide screen (>=780px): 3-column table (变量名 | 值 | 操作)
     ui.column()
         .w_fill()
         .rounded(6)
         .border(1, theme.border)
         .children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(10)
-                .py(7)
-                .gap(8)
-                .bg(theme.surface)
-                .children(|ui| {
-                    ui.column().w(env_key_w).children(|ui| {
-                        ui.text("变量名").muted();
+            if !compact {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(7)
+                    .gap(8)
+                    .bg(theme.surface)
+                    .children(|ui| {
+                        ui.column().w(env_key_w).children(|ui| {
+                            ui.text("变量名").muted();
+                        });
+                        ui.column().w_fill().min_w(0).children(|ui| {
+                            ui.text("值").muted();
+                        });
+                        ui.column().w(env_act_w).children(|ui| {
+                            ui.text("操作").muted();
+                        });
                     });
-                    ui.column().w_fill().min_w(0).children(|ui| {
-                        ui.text("值").muted();
-                    });
-                    ui.column().w(env_act_w).children(|ui| {
-                        ui.text("操作").muted();
-                    });
-                });
+            }
 
             for item in &filtered {
                 let origin = match editable_scope {
@@ -1842,17 +1723,55 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     },
                     None => ValueDetailOrigin::EffectiveReadOnly,
                 };
-                ui.row()
-                    .w_fill()
-                    .px(10)
-                    .py(7)
-                    .gap(8)
-                    .border(1, theme.border)
-                    .children(|ui| {
-                        ui.column().w(env_key_w).min_w(0).children(|ui| {
-                            ui.text(&item.key).mono().w_fill().selectable();
-                        });
-                        ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+
+                if compact {
+                    ui.column()
+                        .w_fill()
+                        .min_w(0)
+                        .px(10)
+                        .py(8)
+                        .gap(4)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                ui.text(&item.key).mono().truncate().w_fill().selectable();
+                                if ui
+                                    .button("查看")
+                                    .icon(IconName::FileText)
+                                    .icon_only()
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    detail_target = Some(ValueDetailState {
+                                        key: item.key.clone(),
+                                        value: item.value.clone(),
+                                        origin: origin.clone(),
+                                    });
+                                }
+                                if let Some(scope) = editable_scope {
+                                    if ui
+                                        .button("编辑")
+                                        .icon(IconName::Edit)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        let edit_val = if item.key.eq_ignore_ascii_case("PATH") {
+                                            split_path_raw(&item.value).join("\n")
+                                        } else {
+                                            item.value.clone()
+                                        };
+                                        edit_target = Some((
+                                            scope,
+                                            item.key.clone(),
+                                            edit_val,
+                                            item.reg_type.unwrap_or(RegType::Sz),
+                                        ));
+                                    }
+                                }
+                            });
                             if item.key.eq_ignore_ascii_case("PATH") {
                                 let segs = split_path_raw(&item.value);
                                 for seg in segs.iter().take(PATH_COLLAPSE_ITEMS) {
@@ -1863,6 +1782,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     })
                                     .mono()
                                     .muted()
+                                    .truncate()
                                     .w_fill()
                                     .selectable();
                                 }
@@ -1882,7 +1802,12 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 }
                             } else {
                                 let (preview, truncated) = truncate_value_preview(&item.value);
-                                ui.text(&preview).mono().muted().w_fill().selectable();
+                                ui.text(&preview)
+                                    .mono()
+                                    .muted()
+                                    .truncate()
+                                    .w_fill()
+                                    .selectable();
                                 if truncated {
                                     if ui
                                         .button("查看全部")
@@ -1900,10 +1825,73 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                 }
                             }
                         });
-                        ui.row()
-                            .w(if editable_scope.is_some() { 116 } else { 64 })
-                            .gap(4)
-                            .children(|ui| {
+                } else {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(7)
+                        .gap(8)
+                        .border(1, theme.border)
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().w(env_key_w).min_w(0).children(|ui| {
+                                ui.text(&item.key).mono().truncate().w_fill().selectable();
+                            });
+                            ui.column().w_fill().min_w(0).gap(2).children(|ui| {
+                                if item.key.eq_ignore_ascii_case("PATH") {
+                                    let segs = split_path_raw(&item.value);
+                                    for seg in segs.iter().take(PATH_COLLAPSE_ITEMS) {
+                                        ui.text(if seg.is_empty() {
+                                            "（空条目）"
+                                        } else {
+                                            seg.as_str()
+                                        })
+                                        .mono()
+                                        .muted()
+                                        .truncate()
+                                        .w_fill()
+                                        .selectable();
+                                    }
+                                    if segs.len() > PATH_COLLAPSE_ITEMS {
+                                        if ui
+                                            .button(format!("… 共 {} 项，点击查看全部", segs.len()))
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            detail_target = Some(ValueDetailState {
+                                                key: item.key.clone(),
+                                                value: item.value.clone(),
+                                                origin: origin.clone(),
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    let (preview, truncated) = truncate_value_preview(&item.value);
+                                    ui.text(&preview)
+                                        .mono()
+                                        .muted()
+                                        .truncate()
+                                        .w_fill()
+                                        .selectable();
+                                    if truncated {
+                                        if ui
+                                            .button("查看全部")
+                                            .icon(IconName::FileText)
+                                            .small()
+                                            .ghost()
+                                            .clicked()
+                                        {
+                                            detail_target = Some(ValueDetailState {
+                                                key: item.key.clone(),
+                                                value: item.value.clone(),
+                                                origin: origin.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            });
+                            ui.row().w(env_act_w).gap(4).items_center().children(|ui| {
                                 if ui
                                     .button("查看")
                                     .icon(IconName::FileText)
@@ -1940,7 +1928,8 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     }
                                 }
                             });
-                    });
+                        });
+                }
             }
         });
 
@@ -1961,6 +1950,7 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             },
             error: None,
         };
+        app.open_direct_env_dialog = true;
     }
 }
 
@@ -2176,7 +2166,7 @@ pub fn render_notes_dialog(ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.column().w(w).gap(10).children(|ui| {
                 ui.text("应用范围与系统变量");
-                ui.text("方案默认写入当前用户（HKCU\\Environment），停用时恢复首次接管前的值。在「当前应用的 Env → 系统级」中可直接新增、修改或删除系统级变量（需管理员权限，可一键提权重启）。")
+                ui.text("方案默认写入当前用户（HKCU\\Environment），停用时恢复首次接管前的值。在「系统Env → 系统级」中可直接新增、修改或删除系统级变量（需管理员权限，可一键提权重启）。")
                     .muted()
                     .w_fill()
                     .selectable();
@@ -2217,7 +2207,9 @@ pub fn render_notes_dialog(ui: &mut Ui<'_>) {
 
 pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let mut changed = false;
-    let w = dialog_width(ui, 400.0);
+    let mut do_relaunch_admin = false;
+    let is_elevated = crate::platform::windows::is_process_elevated();
+    let w = dialog_width(ui, 420.0);
     ui.dialog("settings_dialog")
         .title("设置")
         .children(|ui| {
@@ -2253,6 +2245,53 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     changed = true;
                 }
 
+                ui.text("启动选项");
+                ui.row().w_fill().center().gap(8).children(|ui| {
+                    if ui
+                        .switch(&mut app.settings.run_as_admin, "以管理员身份启动")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.spacer();
+                    if is_elevated {
+                        ui.badge("已提权").success();
+                    }
+                });
+                if app.settings.run_as_admin && !is_elevated {
+                    ui.row().w_fill().center().gap(8).children(|ui| {
+                        ui.text("下次启动将自动请求管理员权限").muted().w_fill();
+                        if ui.button("立即提权重启").small().clicked() {
+                            do_relaunch_admin = true;
+                        }
+                    });
+                }
+
+                if ui
+                    .switch(&mut app.settings.launch_at_startup, "开机自动启动")
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.text("命令行工具 (CLI)");
+                if ui
+                    .switch(
+                        &mut app.settings.cli_enabled,
+                        "启用命令行工具（switchenv-cli）",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if app.settings.cli_enabled {
+                    ui.text("已启用：可在终端使用 switchenv-cli list / status / show / use / off 查询与切换方案")
+                        .muted();
+                } else {
+                    ui.text("未启用：命令行工具将拒绝查询与切换操作")
+                        .muted();
+                }
+
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
                     if ui.button("关闭").primary().clicked() {
@@ -2266,6 +2305,9 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         app.worker.send(WorkerCommand::SaveSettings {
             settings: app.settings.clone(),
         });
+    }
+    if do_relaunch_admin {
+        app.trigger_relaunch_as_admin(ui);
     }
 }
 
@@ -2845,17 +2887,17 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             let can_edit = !matches!(detail.origin, ValueDetailOrigin::EffectiveReadOnly);
 
             ui.column().w(w).gap(10).children(|ui| {
-                ui.row().w_fill().center().gap(8).children(|ui| {
-                    ui.text(&detail.key).mono();
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text(&detail.key).mono().truncate().selectable();
                     match detail.origin {
                         ValueDetailOrigin::EffectiveReadOnly => {
                             ui.badge("当前生效 · 只读");
                         }
-                        ValueDetailOrigin::DirectEnv { scope, reg_type } => {
+                        ValueDetailOrigin::DirectEnv { scope, .. } => {
                             if scope == EnvScope::System {
-                                ui.badge(format!("系统级 · {}", reg_type.label())).warning();
+                                ui.badge("系统级").warning();
                             } else {
-                                ui.badge(format!("用户级 · {}", reg_type.label())).primary();
+                                ui.badge("用户级").primary();
                             }
                         }
                         ValueDetailOrigin::ProfileVar => {
@@ -2931,6 +2973,7 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     },
                     error: None,
                 };
+                app.open_direct_env_dialog = true;
             }
             ValueDetailOrigin::ProfileVar => {
                 app.var_form = VarFormState {
@@ -2942,6 +2985,7 @@ pub fn render_value_detail_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     error: None,
                     show_path_link: false,
                 };
+                app.open_var_form_dialog = true;
             }
             ValueDetailOrigin::EffectiveReadOnly => {}
         }
@@ -3045,13 +3089,13 @@ fn render_backup_kv_list(
         return;
     }
     for (norm, val) in values {
-        let (key_name, type_label, raw_str) = match val {
+        let (key_name, missing, raw_str) = match val {
             BaselineValue::Present(v) => (
                 v.name.clone(),
-                v.reg_type.label(),
+                false,
                 v.decode_string().unwrap_or_else(|| v.display_value()),
             ),
-            BaselineValue::Missing => (norm.clone(), "未设置", "（原不存在）".to_string()),
+            BaselineValue::Missing => (norm.clone(), true, "（原不存在）".to_string()),
         };
         ui.column()
             .w_fill()
@@ -3061,9 +3105,11 @@ fn render_backup_kv_list(
             .rounded(5)
             .border(1, border_col)
             .children(|ui| {
-                ui.row().w_fill().gap(6).center().children(|ui| {
-                    ui.text(&key_name).mono().selectable();
-                    ui.badge(type_label);
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text(&key_name).mono().truncate().selectable();
+                    if missing {
+                        ui.badge("未设置");
+                    }
                 });
                 if key_name.eq_ignore_ascii_case("PATH") && !matches!(val, BaselineValue::Missing)
                 {
@@ -3083,4 +3129,222 @@ fn render_backup_kv_list(
                 }
             });
     }
+}
+
+pub fn render_var_form_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let is_edit = app.var_form.editing_original_key.is_some();
+    let title = if is_edit { "编辑变量" } else { "新增变量" };
+    let w = dialog_width(ui, 480.0);
+
+    ui.dialog("var_form_dialog")
+        .title(title)
+        .children(|ui| {
+            let mut do_save = false;
+            let mut do_delete = false;
+            let mut do_cancel = false;
+            let mut open_path = false;
+
+            ui.column().w(w).gap(10).children(|ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("变量名").muted();
+                    ui.text_input(&mut app.var_form.key)
+                        .placeholder("APP_MODE")
+                        .w_fill();
+                });
+                let val_len = app.var_form.value.chars().count();
+                let over_limit = val_len > crate::core::path::MAX_ENV_VALUE_LEN;
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text("变量值").muted();
+                        ui.spacer();
+                        let counter = ui.text(format!("{} / 8,191", val_len)).text_sm();
+                        if over_limit {
+                            counter.text_color(theme.danger);
+                        } else {
+                            counter.muted();
+                        }
+                    });
+                    ui.textarea(&mut app.var_form.value)
+                        .multiline(4)
+                        .placeholder("development")
+                        .w_fill()
+                        .disabled(app.var_form.op == VarOp::Unset);
+                });
+
+                if let Some(err) = app.var_form.error.clone() {
+                    let show_path_link = app.var_form.show_path_link;
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&err).text_color(theme.danger).w_fill();
+                        if show_path_link {
+                            if ui.button("打开 Path 编辑器").small().clicked() {
+                                open_path = true;
+                            }
+                        }
+                    });
+                }
+
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if is_edit {
+                        if ui.button("删除变量").danger().small().clicked() {
+                            do_delete = true;
+                        }
+                    }
+                    ui.spacer();
+                    if ui.button("取消").small().clicked() {
+                        do_cancel = true;
+                    }
+                    if ui
+                        .button("保存变量")
+                        .primary()
+                        .small()
+                        .disabled(over_limit)
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                });
+            });
+
+            if open_path {
+                app.var_form = VarFormState::default();
+                ui.close_dialog("var_form_dialog");
+                app.open_path_editor();
+            } else if do_cancel {
+                app.var_form = VarFormState::default();
+                ui.close_dialog("var_form_dialog");
+            } else if do_delete {
+                app.apply_var_form_delete();
+                ui.close_dialog("var_form_dialog");
+            } else if do_save {
+                app.apply_var_form_save();
+                if !app.var_form.open {
+                    ui.close_dialog("var_form_dialog");
+                }
+            }
+        });
+}
+
+pub fn render_direct_env_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let is_edit = app.direct_env_form.original_key.is_some();
+    let scope_label = app.direct_env_form.scope.label();
+    let title = format!(
+        "{}{}变量",
+        if is_edit { "编辑" } else { "新增" },
+        scope_label
+    );
+    let w = dialog_width(ui, 520.0);
+
+    ui.dialog("direct_env_dialog")
+        .title(title)
+        .children(|ui| {
+            let is_path = app.direct_env_form.key.trim().eq_ignore_ascii_case("PATH");
+            let mut do_save = false;
+            let mut do_delete = false;
+            let mut do_cancel = false;
+
+            ui.column().w(w).gap(10).children(|ui| {
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    if app.direct_env_form.scope == EnvScope::System {
+                        ui.badge("系统级 (HKLM)").warning();
+                    } else {
+                        ui.badge("用户级 (HKCU)").primary();
+                    }
+                });
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("变量名").muted();
+                    ui.text_input(&mut app.direct_env_form.key)
+                        .placeholder("例如：JAVA_HOME")
+                        .w_fill();
+                });
+
+                let effective_len = if is_path && app.direct_env_form.value.contains('\n') {
+                    app.direct_env_form
+                        .value
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(";")
+                        .chars()
+                        .count()
+                } else {
+                    app.direct_env_form.value.chars().count()
+                };
+                let over_limit = effective_len > crate::core::path::MAX_ENV_VALUE_LEN;
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        if is_path {
+                            ui.text("变量值（每行一个目录，保存时以分号合并）").muted();
+                        } else {
+                            ui.text("变量值").muted();
+                        }
+                        ui.spacer();
+                        let counter = ui.text(format!("{} / 8,191", effective_len)).text_sm();
+                        if over_limit {
+                            counter.text_color(theme.danger);
+                        } else {
+                            counter.muted();
+                        }
+                    });
+                    if is_path {
+                        ui.textarea(&mut app.direct_env_form.value)
+                            .multiline(8)
+                            .w_fill();
+                    } else {
+                        ui.textarea(&mut app.direct_env_form.value)
+                            .multiline(4)
+                            .placeholder("输入变量值")
+                            .w_fill();
+                    }
+                });
+
+                if let Some(ref err) = app.direct_env_form.error {
+                    ui.text(err).text_color(theme.danger).w_fill();
+                }
+
+                ui.row().w_fill().gap(8).children(|ui| {
+                    if is_edit {
+                        if ui
+                            .button("删除变量")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .small()
+                            .clicked()
+                        {
+                            do_delete = true;
+                        }
+                    }
+                    ui.spacer();
+                    if ui.button("取消").small().clicked() {
+                        do_cancel = true;
+                    }
+                    if ui
+                        .button(format!("保存并写入{}", scope_label))
+                        .primary()
+                        .small()
+                        .disabled(over_limit)
+                        .clicked()
+                    {
+                        do_save = true;
+                    }
+                });
+            });
+
+            if do_cancel {
+                app.direct_env_form = DirectEnvFormState::default();
+                ui.close_dialog("direct_env_dialog");
+            } else if do_delete {
+                app.apply_direct_env_delete();
+                ui.close_dialog("direct_env_dialog");
+            } else if do_save {
+                app.apply_direct_env_save();
+                if !app.direct_env_form.open {
+                    ui.close_dialog("direct_env_dialog");
+                }
+            }
+        });
 }

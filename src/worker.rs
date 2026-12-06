@@ -10,7 +10,9 @@ use crate::core::model::{
     Profile, RegType, RegistryValue,
 };
 use crate::core::path::{evaluate_path_preview, PathInspector, PathPreview, MAX_ENV_VALUE_LEN};
-use crate::platform::windows::{is_process_elevated, launch_verification_powershell};
+use crate::platform::windows::{
+    is_process_elevated, launch_verification_powershell, set_launch_at_startup,
+};
 use crate::storage::Storage;
 use cpui::Waker;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1003,6 +1005,13 @@ fn handle_command(
             }
         }
         WorkerCommand::SaveSettings { settings } => {
+            if let Err(e) = set_launch_at_startup(settings.launch_at_startup) {
+                send(WorkerEvent::Error {
+                    message: e,
+                    open_window: false,
+                });
+                return;
+            }
             if let Err(e) = storage.save_settings(&settings) {
                 send(WorkerEvent::Error {
                     message: e.to_string(),
@@ -1025,25 +1034,16 @@ fn handle_command(
             value,
             reg_type,
         } => {
-            if value.encode_utf16().count() > MAX_ENV_VALUE_LEN {
+            if value.chars().count() > MAX_ENV_VALUE_LEN {
                 send(WorkerEvent::Error {
-                    message: format!("变量 {} 的值超过 Windows 长度限制", key),
+                    message: format!(
+                        "变量 {} 的值超过 8,191 字符限制（当前 {} 字符）",
+                        key,
+                        value.chars().count()
+                    ),
                     open_window: false,
                 });
                 return;
-            }
-
-            // Capture before-values for encrypted history backup
-            let mut before_values = BTreeMap::new();
-            let read_key = |k: &str| match scope {
-                EnvScope::System => env.read_system_value(k).unwrap_or(BaselineValue::Missing),
-                EnvScope::User => env.read_user_value(k).unwrap_or(BaselineValue::Missing),
-            };
-            before_values.insert(normalize_key(&key), read_key(&key));
-            if let Some(ref orig) = original_key {
-                if normalize_key(orig) != normalize_key(&key) {
-                    before_values.insert(normalize_key(orig), read_key(orig));
-                }
             }
 
             let effective_type = if reg_type.is_supported() {
@@ -1052,6 +1052,40 @@ fn handle_command(
                 RegType::Sz
             };
             let reg_val = RegistryValue::new_with_type(key.clone(), effective_type, &value);
+            let is_rename = original_key
+                .as_ref()
+                .is_some_and(|orig| normalize_key(orig) != normalize_key(&key));
+
+            let read_key = |k: &str| match scope {
+                EnvScope::System => env.read_system_value(k).unwrap_or(BaselineValue::Missing),
+                EnvScope::User => env.read_user_value(k).unwrap_or(BaselineValue::Missing),
+            };
+            let existing = read_key(&key);
+            if !is_rename
+                && matches!(
+                    &existing,
+                    BaselineValue::Present(cur)
+                        if cur.reg_type == reg_val.reg_type && cur.raw_bytes == reg_val.raw_bytes
+                )
+            {
+                let snapshot = build_snapshot(storage, env);
+                send(WorkerEvent::StateUpdated {
+                    snapshot,
+                    notice: Some(format!("{}变量 {} 未发生变化，未写入也未备份", scope.label(), key)),
+                    broadcast_warning: None,
+                    select_profile_id: None,
+                });
+                return;
+            }
+
+            // Capture before-values for encrypted history backup
+            let mut before_values = BTreeMap::new();
+            before_values.insert(normalize_key(&key), existing);
+            if is_rename {
+                if let Some(ref orig) = original_key {
+                    before_values.insert(normalize_key(orig), read_key(orig));
+                }
+            }
             let write_res = match scope {
                 EnvScope::System => env.write_system_value(&reg_val),
                 EnvScope::User => env.write_user_value(&reg_val),
@@ -1134,6 +1168,16 @@ fn handle_command(
                 EnvScope::System => env.read_system_value(&key).unwrap_or(BaselineValue::Missing),
                 EnvScope::User => env.read_user_value(&key).unwrap_or(BaselineValue::Missing),
             };
+            if matches!(before_val, BaselineValue::Missing) {
+                let snapshot = build_snapshot(storage, env);
+                send(WorkerEvent::StateUpdated {
+                    snapshot,
+                    notice: Some(format!("{}变量 {} 不存在，无需删除或备份", scope.label(), key)),
+                    broadcast_warning: None,
+                    select_profile_id: None,
+                });
+                return;
+            }
             let mut before_values = BTreeMap::new();
             before_values.insert(normalize_key(&key), before_val);
 

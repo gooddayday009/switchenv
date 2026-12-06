@@ -261,12 +261,15 @@ pub struct SwitchEnvApp {
     pub open_import_dialog: bool,
     pub open_value_detail_dialog: bool,
     pub open_backup_view_dialog: bool,
+    pub open_var_form_dialog: bool,
+    pub open_direct_env_dialog: bool,
     pub restore_preview: Option<RestorePreviewData>,
     pub value_detail: Option<ValueDetailState>,
     pub backup_inspect: Option<BackupInspectState>,
     pub export_state: ExportDialogState,
     pub import_state: ImportDialogState,
     pub applied_appearance: Option<AppearanceSetting>,
+    pub sidebar_width: f32,
 }
 
 impl SwitchEnvApp {
@@ -327,12 +330,15 @@ impl SwitchEnvApp {
             open_import_dialog: false,
             open_value_detail_dialog: false,
             open_backup_view_dialog: false,
+            open_var_form_dialog: false,
+            open_direct_env_dialog: false,
             restore_preview: None,
             value_detail: None,
             backup_inspect: None,
             export_state: ExportDialogState::default(),
             import_state: ImportDialogState::default(),
             applied_appearance: None,
+            sidebar_width: 232.0,
         }
     }
 
@@ -587,7 +593,7 @@ impl SwitchEnvApp {
             let entries: Vec<String> = self
                 .var_form
                 .value
-                .split(';')
+                .split([';', '\n', '\r'])
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
@@ -619,9 +625,16 @@ impl SwitchEnvApp {
         let action = match self.var_form.op {
             VarOp::Set => {
                 if self.var_form.value.is_empty() || self.var_form.value.contains('\0') {
-                    self.var_form.error = Some(
-                        "变量值不能为空。如需移除用户级变量，请将操作改为「移除用户值」。".to_string(),
-                    );
+                    self.var_form.error = Some("变量值不能为空，且不能包含 NUL 字符。".to_string());
+                    self.var_form.show_path_link = false;
+                    return;
+                }
+                let val_len = self.var_form.value.chars().count();
+                if val_len > crate::core::path::MAX_ENV_VALUE_LEN {
+                    self.var_form.error = Some(format!(
+                        "变量值不能超过 8,191 字符（当前 {} 字符）。",
+                        val_len
+                    ));
                     self.var_form.show_path_link = false;
                     return;
                 }
@@ -740,6 +753,15 @@ impl SwitchEnvApp {
         } else {
             self.direct_env_form.value.clone()
         };
+
+        let val_len = value.chars().count();
+        if val_len > crate::core::path::MAX_ENV_VALUE_LEN {
+            self.direct_env_form.error = Some(format!(
+                "变量值不能超过 8,191 字符（当前 {} 字符）。",
+                val_len
+            ));
+            return;
+        }
 
         let scope = self.direct_env_form.scope;
         let original_key = self.direct_env_form.original_key.clone();
@@ -1107,6 +1129,12 @@ impl App for SwitchEnvApp {
         if std::mem::take(&mut self.open_backup_view_dialog) {
             ui.open_dialog("backup_view_dialog");
         }
+        if std::mem::take(&mut self.open_var_form_dialog) {
+            ui.open_dialog("var_form_dialog");
+        }
+        if std::mem::take(&mut self.open_direct_env_dialog) {
+            ui.open_dialog("direct_env_dialog");
+        }
 
         // Handle import/export native file dialog results
         if let Some([path]) = ui.file_dialog_result("import_config_file") {
@@ -1185,63 +1213,77 @@ impl App for SwitchEnvApp {
                     }
                 });
 
-            // 2. Main Split Workspace: Left Sidebar + Right Main Area
-            ui.row().w_fill().h_fill().children(|ui| {
-                self.render_sidebar(ui);
+            // 2. Main Split Workspace: Draggable Left Sidebar + Right Main Area
+            let max_sidebar = (win_w * 0.48).clamp(180.0, 420.0);
+            let mut sidebar_w = self.sidebar_width.clamp(150.0, max_sidebar);
+            let main_w = (win_w - sidebar_w - 5.0).max(200.0);
+            let main_pad = if narrow { 12 } else { 22 };
+            ui.resizable(&mut sidebar_w)
+                .min(150.0)
+                .max(max_sidebar)
+                .first(|ui| {
+                    self.render_sidebar(ui);
+                })
+                .second(|ui| {
+                    // Right Workspace (scrollable, constrained to available width so long values never overflow)
+                    ui.scroll().w_fill().h_fill().min_w(0).max_w(main_w).children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .min_w(0)
+                            .max_w(main_w)
+                            .p(main_pad)
+                            .gap(12)
+                            .children(|ui| {
+                                // Global banners
+                                if let Some(ref ro) = self.read_only_error {
+                                    ui.alert(ro)
+                                        .title("数据库处于只读保护状态")
+                                        .danger();
+                                }
+                                if let Some(ref warn) = self.tray_init_warning {
+                                    ui.alert(warn).title("托盘初始化提示").warning();
+                                }
+                                if let Some(ref bwarn) = self.broadcast_warning {
+                                    ui.alert(bwarn).title("系统刷新通知提示").warning();
+                                }
+                                if let Some(ref err) = self.error_banner {
+                                    ui.alert(err).danger();
+                                }
+                                if !self.conflicts.is_empty()
+                                    && self.view != WorkspaceView::ConflictResolution
+                                {
+                                    ui.row()
+                                        .w_fill()
+                                        .p(10)
+                                        .gap(10)
+                                        .rounded(6)
+                                        .border(1, theme.danger)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text("检测到受管变量被外部修改，切换前需先处理冲突。");
+                                            ui.spacer();
+                                            if ui.button("处理冲突").danger().small().clicked() {
+                                                self.view = WorkspaceView::ConflictResolution;
+                                            }
+                                        });
+                                }
 
-                // Right Workspace (scrollable, constrained to available width so long values wrap cleanly)
-                let main_pad = if narrow { 12 } else { 22 };
-                ui.scroll().w_fill().h_fill().min_w(0).children(|ui| {
-                    ui.column().w_fill().min_w(0).p(main_pad).gap(12).children(|ui| {
-                        // Global banners
-                        if let Some(ref ro) = self.read_only_error {
-                            ui.alert(ro)
-                                .title("数据库处于只读保护状态")
-                                .danger();
-                        }
-                        if let Some(ref warn) = self.tray_init_warning {
-                            ui.alert(warn).title("托盘初始化提示").warning();
-                        }
-                        if let Some(ref bwarn) = self.broadcast_warning {
-                            ui.alert(bwarn).title("系统刷新通知提示").warning();
-                        }
-                        if let Some(ref err) = self.error_banner {
-                            ui.alert(err).danger();
-                        }
-                        if !self.conflicts.is_empty()
-                            && self.view != WorkspaceView::ConflictResolution
-                        {
-                            ui.row()
-                                .w_fill()
-                                .p(10)
-                                .gap(10)
-                                .rounded(6)
-                                .border(1, theme.danger)
-                                .center()
-                                .children(|ui| {
-                                    ui.text("检测到受管变量被外部修改，切换前需先处理冲突。");
-                                    ui.spacer();
-                                    if ui.button("处理冲突").danger().small().clicked() {
-                                        self.view = WorkspaceView::ConflictResolution;
+                                match self.view {
+                                    WorkspaceView::ProfileEditor => {
+                                        views::render_profile_editor(self, ui)
                                     }
-                                });
-                        }
-
-                        match self.view {
-                            WorkspaceView::ProfileEditor => {
-                                views::render_profile_editor(self, ui)
-                            }
-                            WorkspaceView::PathEditor => views::render_path_editor(self, ui),
-                            WorkspaceView::DiffReview => views::render_diff_review(self, ui),
-                            WorkspaceView::ConflictResolution => {
-                                views::render_conflict_resolution(self, ui)
-                            }
-                            WorkspaceView::CurrentEnv => views::render_current_env(self, ui),
-                            WorkspaceView::History => views::render_history(self, ui),
-                        }
+                                    WorkspaceView::PathEditor => views::render_path_editor(self, ui),
+                                    WorkspaceView::DiffReview => views::render_diff_review(self, ui),
+                                    WorkspaceView::ConflictResolution => {
+                                        views::render_conflict_resolution(self, ui)
+                                    }
+                                    WorkspaceView::CurrentEnv => views::render_current_env(self, ui),
+                                    WorkspaceView::History => views::render_history(self, ui),
+                                }
+                            });
                     });
                 });
-            });
+            self.sidebar_width = sidebar_w;
 
             // 3. Bottom Status Footer matching prototype .se-footer
             ui.row()
@@ -1303,6 +1345,8 @@ impl App for SwitchEnvApp {
         views::render_import_dialog(self, ui);
         views::render_value_detail_dialog(self, ui);
         views::render_backup_view_dialog(self, ui);
+        views::render_var_form_dialog(self, ui);
+        views::render_direct_env_dialog(self, ui);
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -1327,29 +1371,21 @@ impl SwitchEnvApp {
         let border_col = theme.border;
         let rail_bg = theme.surface;
         let win_w = ui.window_size().0;
-        let sidebar_w = if win_w < 600.0 {
-            156.0
-        } else if win_w < 780.0 {
-            188.0
-        } else {
-            232.0
-        };
         let pad = if win_w < 680.0 { 8 } else { 12 };
 
         ui.column()
-            .w(sidebar_w)
+            .w_fill()
             .h_fill()
             .p(pad)
             .gap(8)
             .bg(rail_bg)
-            .border(1, border_col)
             .children(|ui| {
-                // 1. "当前应用的 Env" readonly nav link with Layers icon
+                // 1. "系统Env" nav link with Layers icon
                 let env_selected = self.view == WorkspaceView::CurrentEnv;
                 let mut env_tab_val = if env_selected { 1u8 } else { 0u8 };
                 if ui
-                    .sidebar_item(&mut env_tab_val, 1u8, "当前应用的 Env")
-                    .icon(IconName::Layers)
+                    .sidebar_item(&mut env_tab_val, 1u8, "系统Env")
+                    .icon(IconName::Monitor)
                     .clicked()
                 {
                     self.view = WorkspaceView::CurrentEnv;
@@ -1518,10 +1554,10 @@ impl SwitchEnvApp {
                                                 }
                                             }
                                         } else {
+                                            let mut item_sel = if is_selected { 1u8 } else { 0u8 };
                                             let btn_resp = ui
-                                                .button(&profile.name)
-                                                .ghost()
-                                                .w_fill()
+                                                .sidebar_item(&mut item_sel, 1u8, &profile.name)
+                                                .icon(IconName::FileText)
                                                 .response();
                                             if btn_resp.clicked() {
                                                 self.select_profile(profile.id.clone());
@@ -1547,7 +1583,7 @@ impl SwitchEnvApp {
                                                     }
                                                     ui.separator();
                                                     if ui
-                                                        .menu_item("删除方案")
+                                                        .menu_item("删除")
                                                         .icon(IconName::Trash)
                                                         .danger()
                                                         .disabled(!can_delete)

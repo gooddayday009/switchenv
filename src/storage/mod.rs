@@ -63,6 +63,7 @@ impl Storage {
             "PRAGMA foreign_keys = ON;
              PRAGMA synchronous = FULL;
              PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS schema_meta (
                  version INTEGER PRIMARY KEY
              );
@@ -109,11 +110,67 @@ impl Storage {
              );
              CREATE TABLE IF NOT EXISTS settings (
                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                 json TEXT NOT NULL
+                 payload_enc BLOB NOT NULL
              );
              INSERT OR IGNORE INTO schema_meta (version) VALUES (1);",
         )
         .map_err(|e| EngineError::Storage(format!("初始化数据库表结构失败：{}", e)))?;
+
+        // Migrate legacy plaintext `settings(singleton, json)` table to encrypted `payload_enc`.
+        let has_legacy_json_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(settings)")
+                .map_err(|e| EngineError::Storage(format!("检查 settings 表结构失败：{}", e)))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| EngineError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "json") && !cols.iter().any(|c| c == "payload_enc")
+        };
+
+        if has_legacy_json_col {
+            let legacy_json: Option<String> = conn
+                .query_row("SELECT json FROM settings WHERE singleton = 1", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+
+            let migrated_blob: Option<Vec<u8>> = match legacy_json {
+                Some(s) => {
+                    let parsed: AppSettings = serde_json::from_str(&s).unwrap_or_default();
+                    let plain = serde_json::to_vec(&parsed)
+                        .map_err(|e| EngineError::Storage(format!("迁移设置序列化失败：{}", e)))?;
+                    let enc = crypto
+                        .encrypt(&plain)
+                        .map_err(|e| EngineError::Storage(format!("迁移设置加密失败：{}", e)))?;
+                    Some(enc)
+                }
+                None => None,
+            };
+
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            tx.execute_batch(
+                "DROP TABLE settings;
+                 CREATE TABLE settings (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     payload_enc BLOB NOT NULL
+                 );",
+            )
+            .map_err(|e| EngineError::Storage(format!("重建加密 settings 表失败：{}", e)))?;
+            if let Some(blob) = migrated_blob {
+                tx.execute(
+                    "INSERT INTO settings (singleton, payload_enc) VALUES (1, ?1)",
+                    params![blob],
+                )
+                .map_err(|e| EngineError::Storage(format!("写入迁移后加密设置失败：{}", e)))?;
+            }
+            tx.commit()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -343,6 +400,10 @@ impl Storage {
         let old = self
             .get_profile(profile_id)?
             .ok_or_else(|| EngineError::Storage("找不到指定方案".to_string()))?;
+
+        if old.raw_text == new_raw_text && old.path_entries == new_path_entries {
+            return Ok(old);
+        }
 
         let now = Utc::now();
         let new_rev = old.revision + 1;
@@ -622,25 +683,27 @@ impl Storage {
 
     pub fn load_settings(&self) -> Result<AppSettings, EngineError> {
         let conn = self.conn.lock().unwrap();
-        let json: Option<String> = conn
-            .query_row("SELECT json FROM settings WHERE singleton = 1", [], |r| {
-                r.get(0)
-            })
+        let blob: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT payload_enc FROM settings WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(|e| EngineError::Storage(e.to_string()))?;
-        Ok(json
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
+        match blob {
+            None => Ok(AppSettings::default()),
+            Some(b) => self.decrypt_json(&b, "应用设置"),
+        }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), EngineError> {
         self.check_writable()?;
-        let json = serde_json::to_string(settings)
-            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let blob = self.encrypt_json(settings)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO settings (singleton, json) VALUES (1, ?1)",
-            params![json],
+            "INSERT OR REPLACE INTO settings (singleton, payload_enc) VALUES (1, ?1)",
+            params![blob],
         )
         .map_err(|e| EngineError::Storage(e.to_string()))?;
         Ok(())

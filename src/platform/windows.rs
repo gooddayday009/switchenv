@@ -58,13 +58,14 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON,
-    HWND_BROADCAST, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+    GetMessageW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CW_USEDEFAULT, HICON, HWND_BROADCAST, ICONINFO, IDI_APPLICATION, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
 };
 
@@ -972,6 +973,61 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     Ok(())
 }
 
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "SwitchEnv";
+
+/// Enable or disable launching SwitchEnv when the current Windows user signs in.
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    unsafe {
+        let subkey_w = to_wide_nul(RUN_SUBKEY);
+        let name_w = to_wide_nul(RUN_VALUE_NAME);
+        let mut hkey = HKEY::default();
+        let status = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_READ,
+            None,
+            &mut hkey,
+            None,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(format!("打开开机启动注册表项失败：{:?}", status));
+        }
+
+        let res = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("无法获取程序路径：{}", e))?;
+            let cmd = format!("\"{}\"", exe.display());
+            let bytes = crate::core::model::encode_utf16_nul(&cmd);
+            let st = RegSetValueExW(
+                hkey,
+                PCWSTR(name_w.as_ptr()),
+                0,
+                REG_VALUE_TYPE(1), // REG_SZ
+                Some(&bytes),
+            );
+            if st == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("写入开机启动项失败：{:?}", st))
+            }
+        } else {
+            let st = RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr()));
+            if st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("移除开机启动项失败：{:?}", st))
+            }
+        };
+
+        let _ = RegCloseKey(hkey);
+        res
+    }
+}
+
 // ============================================================================
 // 5. System Tray (Shell_NotifyIconW + hidden HWND + TaskbarCreated)
 // ============================================================================
@@ -1060,6 +1116,13 @@ impl WindowsTray {
                         return;
                     }
                 };
+
+                // Allow Explorer (medium integrity) to deliver tray & taskbar messages
+                // even when SwitchEnv is running elevated as Administrator (UIPI).
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, None);
+                if tb_msg != 0 {
+                    let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
+                }
 
                 *hwnd_clone.lock().unwrap() = Some(hwnd.0 as isize);
 
@@ -1258,7 +1321,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
         hmenu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
         pt.x,
         pt.y,
         0,
@@ -1266,6 +1329,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         None,
     )
     .0 as usize;
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(hmenu);
 
     let event = if cmd == MENU_CMD_OPEN {
@@ -1285,9 +1349,25 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     };
 
     if let Some(ev) = event {
+        let is_exit = matches!(ev, TrayEvent::ExitApp);
+        let is_open = matches!(ev, TrayEvent::OpenWindow);
+        if is_open {
+            // Restore directly from tray thread so hidden window becomes visible before Wake
+            restore_main_window(crate::ui::MAIN_WINDOW_TITLE);
+        }
         let _ = shared.tx.send(ev);
         if let Some(ref waker) = *shared.waker.lock().unwrap() {
             waker.wake();
+        }
+        if is_exit {
+            remove_tray_icon(hwnd);
+            PostQuitMessage(0);
+            // If main window is hidden (SW_HIDE), Windows does not dispatch WM_PAINT/Wake;
+            // ensure the process exits cleanly after giving the UI loop a brief window.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                std::process::exit(0);
+            });
         }
     }
 }
@@ -1309,10 +1389,11 @@ unsafe extern "system" fn tray_wnd_proc(
 
     match msg {
         WM_TRAY_CALLBACK => {
-            let ev = lparam.0 as u32;
-            if ev == WM_RBUTTONUP {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
                 show_tray_menu(hwnd);
             } else if ev == WM_LBUTTONDBLCLK {
+                restore_main_window(crate::ui::MAIN_WINDOW_TITLE);
                 if let Some(shared) = TRAY_SHARED.get() {
                     let _ = shared.tx.send(TrayEvent::OpenWindow);
                     if let Some(ref waker) = *shared.waker.lock().unwrap() {

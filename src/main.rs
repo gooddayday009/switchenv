@@ -3,7 +3,8 @@
 use std::sync::mpsc;
 use std::sync::Arc;
 use switchenv::platform::windows::{
-    acquire_single_instance, DpapiCrypto, WindowsEnvStore, WindowsPathInspector, WindowsTray,
+    acquire_single_instance, is_process_elevated, relaunch_as_admin, DpapiCrypto, WindowsEnvStore,
+    WindowsPathInspector, WindowsTray,
 };
 use switchenv::platform::TrayEvent;
 use switchenv::storage::pqc::PqcEnvelopeCrypto;
@@ -12,17 +13,7 @@ use switchenv::ui::{build_window_options, SwitchEnvApp};
 use switchenv::worker::WorkerHandle;
 
 fn main() {
-    // 1. Per-user single-instance guard; second instance activates existing window and exits.
-    let _instance_guard = match acquire_single_instance() {
-        Ok(Some(guard)) => guard,
-        Ok(None) => return,
-        Err(e) => {
-            eprintln!("Single-instance check warning: {}", e);
-            return;
-        }
-    };
-
-    // 2. Open Post-Quantum (NIST FIPS 203 ML-KEM-1024 + HKDF-SHA3-256 + AES-256-GCM)
+    // 1. Open Post-Quantum (NIST FIPS 203 ML-KEM-1024 + HKDF-SHA3-256 + AES-256-GCM)
     //    protected SQLite database at %LOCALAPPDATA%\SwitchEnv\switchenv.db.
     //    The ML-KEM-1024 master keypair is protected at rest by current-user Windows DPAPI.
     let db_path = Storage::default_db_path().expect("无法定位本地数据目录");
@@ -32,6 +23,26 @@ fn main() {
         PqcEnvelopeCrypto::load_or_create(&key_path, dpapi).expect("无法初始化后量子加密主密钥"),
     );
     let storage = Arc::new(Storage::open_path(&db_path, pqc_crypto).expect("无法打开本地数据库"));
+
+    // 2. If user enabled "以管理员身份启动", elevate via UAC before taking the single-instance lock.
+    if let Ok(settings) = storage.load_settings() {
+        let skip_elevate = std::env::args().any(|a| a == "--no-elevate");
+        if settings.run_as_admin && !is_process_elevated() && !skip_elevate {
+            if relaunch_as_admin().is_ok() {
+                return;
+            }
+        }
+    }
+
+    // 3. Per-user single-instance guard; second instance activates existing window and exits.
+    let _instance_guard = match acquire_single_instance() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("Single-instance check warning: {}", e);
+            return;
+        }
+    };
 
     // 3. Create Windows platform environment & Path inspector and spawn serial worker.
     let env_store = Arc::new(WindowsEnvStore::production());

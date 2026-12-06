@@ -352,6 +352,12 @@ pub enum CloseBehavior {
 pub struct AppSettings {
     pub appearance: AppearanceSetting,
     pub close_behavior: CloseBehavior,
+    #[serde(default)]
+    pub run_as_admin: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
+    #[serde(default)]
+    pub cli_enabled: bool,
 }
 
 /// Live status of the environment switcher.

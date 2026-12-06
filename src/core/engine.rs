@@ -342,10 +342,11 @@ pub fn plan_apply_profile(
 
             let target_val = match action {
                 VarAction::Set { key, value } => {
-                    if value.encode_utf16().count() > MAX_ENV_VALUE_LEN {
+                    if value.chars().count() > MAX_ENV_VALUE_LEN {
                         blocked_reasons.push(format!(
-                            "变量 {} 的值超过 Windows 长度限制",
-                            key
+                            "变量 {} 的值超过 8,191 字符限制（当前 {} 字符）",
+                            key,
+                            value.chars().count()
                         ));
                         continue;
                     }

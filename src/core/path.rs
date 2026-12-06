@@ -7,8 +7,8 @@ pub const MONITORED_COMMANDS: &[&str] = &[
     "gradle",
 ];
 
-/// Max length for a Windows environment variable value (32,767 UTF-16 code units).
-pub const MAX_ENV_VALUE_LEN: usize = 32_760;
+/// Max length for an environment variable value (8,191 characters).
+pub const MAX_ENV_VALUE_LEN: usize = 8_191;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveKind {
@@ -407,11 +407,11 @@ pub fn evaluate_path_preview(
     };
 
     let length_error = composed_user_path.as_ref().and_then(|s| {
-        if s.encode_utf16().count() > MAX_ENV_VALUE_LEN {
+        if s.chars().count() > MAX_ENV_VALUE_LEN {
             has_blocking_errors = true;
             Some(format!(
-                "合成后的用户 Path 超过 Windows 长度限制（当前 {} 字符）",
-                s.encode_utf16().count()
+                "合成后的用户 Path 超过 8,191 字符限制（当前 {} 字符）",
+                s.chars().count()
             ))
         } else {
             None

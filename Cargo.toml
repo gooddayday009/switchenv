@@ -2,6 +2,7 @@
 name = "switchenv"
 version = "0.1.0"
 edition = "2021"
+default-run = "switchenv"
 description = "Windows desktop environment variable profile switcher"
 
 [dependencies]
