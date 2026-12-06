@@ -20,6 +20,9 @@ Built with Rust, CPUI, and native Win32 APIs.
 
 ## Overview
 
+<img width="1069" height="716" alt="image" src="https://github.com/user-attachments/assets/09f536ed-271a-4da1-95f7-52d694aa5bc3" />
+
+
 Managing multiple sets of Windows environment variables—local development, staging endpoints, temporary CLI proxies, or competing JDK/Node/Python `Path` directories—is tedious and error-prone with the built-in System Properties dialog.
 
 **SwitchEnv** lets you organize variables into named profiles, preview every registry diff before applying, protect against external edits and unsafe `Path` entries, and restore your original baseline with a single click—all backed by **NIST FIPS 203 ML-KEM-1024** post-quantum encryption.
