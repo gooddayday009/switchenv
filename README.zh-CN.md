@@ -20,6 +20,9 @@
 
 ## 项目简介
 
+<img width="1069" height="716" alt="image" src="https://github.com/user-attachments/assets/8b28be83-668a-4377-a1a1-f39f31a91166" />
+
+
 在日常开发与调试中，经常需要在多套环境变量之间切换（如本地开发、联调测试、临时命令行代理、多版本 JDK/Node/Python 的 `Path` 目录等），使用 Windows 自带的环境变量对话框既繁琐又容易误删原配置。
 
 **SwitchEnv** 让你以「方案」为单位管理环境变量：写入前提供完整差异审阅、内置外部冲突保护与异常回滚、针对 `Path` 提供专用安全校验与命令命中预览，并采用 **NIST FIPS 203 ML-KEM-1024** 后量子信封加密保护全部本地配置与历史备份。
