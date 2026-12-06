@@ -1,0 +1,624 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use switchenv::core::engine::{
+    build_manual_backup_snapshot, can_quick_switch, execute_plan, plan_apply_profile,
+    plan_deactivate, plan_restore_env_backup, recover_pending,
+    resolve_conflicts_deactivate_keep_external, BroadcastResult, EngineError, EnvStore, PlanResult,
+    StateStore,
+};
+use switchenv::core::model::{
+    normalize_key, BackupPayload, BaselineValue, HistoryActionKind, PendingRecovery, RegType,
+    RegistryValue, WriteIntent,
+};
+use switchenv::core::path::{DirInspectError, DriveKind, InspectedDir, PathInspector};
+use switchenv::storage::{CryptoProvider, Storage};
+
+// ============================================================================
+// In-Memory Test Doubles (with Fault Injection)
+// ============================================================================
+
+struct PassthroughCrypto;
+impl CryptoProvider for PassthroughCrypto {
+    fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(plaintext.to_vec())
+    }
+    fn decrypt(&self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(ciphertext.to_vec())
+    }
+}
+
+struct MockEnvStore {
+    user: Mutex<BTreeMap<String, RegistryValue>>,
+    system: Mutex<BTreeMap<String, RegistryValue>>,
+    fail_on_write_key: Mutex<Option<String>>,
+}
+
+impl MockEnvStore {
+    fn new() -> Self {
+        Self {
+            user: Mutex::new(BTreeMap::new()),
+            system: Mutex::new(BTreeMap::new()),
+            fail_on_write_key: Mutex::new(None),
+        }
+    }
+
+    fn set_user(&self, val: RegistryValue) {
+        self.user
+            .lock()
+            .unwrap()
+            .insert(normalize_key(&val.name), val);
+    }
+
+    fn set_system(&self, val: RegistryValue) {
+        self.system
+            .lock()
+            .unwrap()
+            .insert(normalize_key(&val.name), val);
+    }
+
+    fn fail_writes_to(&self, key: Option<&str>) {
+        *self.fail_on_write_key.lock().unwrap() = key.map(normalize_key);
+    }
+}
+
+impl EnvStore for MockEnvStore {
+    fn read_user_value(&self, key: &str) -> Result<BaselineValue, EngineError> {
+        let map = self.user.lock().unwrap();
+        Ok(map
+            .get(&normalize_key(key))
+            .cloned()
+            .map(BaselineValue::Present)
+            .unwrap_or(BaselineValue::Missing))
+    }
+
+    fn read_system_value(&self, key: &str) -> Result<BaselineValue, EngineError> {
+        let map = self.system.lock().unwrap();
+        Ok(map
+            .get(&normalize_key(key))
+            .cloned()
+            .map(BaselineValue::Present)
+            .unwrap_or(BaselineValue::Missing))
+    }
+
+    fn list_user_values(&self) -> Result<BTreeMap<String, RegistryValue>, EngineError> {
+        Ok(self.user.lock().unwrap().clone())
+    }
+
+    fn list_system_values(&self) -> Result<BTreeMap<String, RegistryValue>, EngineError> {
+        Ok(self.system.lock().unwrap().clone())
+    }
+
+    fn write_user_value(&self, val: &RegistryValue) -> Result<(), EngineError> {
+        let norm = normalize_key(&val.name);
+        if self.fail_on_write_key.lock().unwrap().as_deref() == Some(norm.as_str()) {
+            return Err(EngineError::RegistryWrite {
+                key: val.name.clone(),
+                message: "injected write failure".to_string(),
+            });
+        }
+        self.user.lock().unwrap().insert(norm, val.clone());
+        Ok(())
+    }
+
+    fn delete_user_value(&self, key: &str) -> Result<(), EngineError> {
+        let norm = normalize_key(key);
+        if self.fail_on_write_key.lock().unwrap().as_deref() == Some(norm.as_str()) {
+            return Err(EngineError::RegistryWrite {
+                key: key.to_string(),
+                message: "injected delete failure".to_string(),
+            });
+        }
+        self.user.lock().unwrap().remove(&norm);
+        Ok(())
+    }
+
+    fn write_system_value(&self, val: &RegistryValue) -> Result<(), EngineError> {
+        self.system
+            .lock()
+            .unwrap()
+            .insert(normalize_key(&val.name), val.clone());
+        Ok(())
+    }
+
+    fn delete_system_value(&self, key: &str) -> Result<(), EngineError> {
+        self.system.lock().unwrap().remove(&normalize_key(key));
+        Ok(())
+    }
+
+    fn broadcast_setting_change(&self) -> BroadcastResult {
+        BroadcastResult::Sent
+    }
+
+    fn read_effective_env_block(&self) -> Result<BTreeMap<String, String>, EngineError> {
+        let mut out = BTreeMap::new();
+        for v in self.system.lock().unwrap().values() {
+            if let Some(s) = v.decode_string() {
+                out.insert(v.name.clone(), s);
+            }
+        }
+        for v in self.user.lock().unwrap().values() {
+            if let Some(s) = v.decode_string() {
+                out.insert(v.name.clone(), s);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct MockPathInspector;
+impl PathInspector for MockPathInspector {
+    fn inspect_dir(&self, path: &str) -> Result<InspectedDir, DirInspectError> {
+        Ok(InspectedDir {
+            canonical_path: path.to_string(),
+            identity: path.to_ascii_lowercase(),
+            drive_kind: DriveKind::Fixed,
+            has_reparse_point_in_chain: false,
+            writable_by_broad_users: false,
+            ancestor_replaceable_by_broad_users: false,
+            permission_check_reliable: true,
+        })
+    }
+
+    fn resolve_existing_identity(&self, entry: &str) -> Option<(String, String)> {
+        if entry.contains('%') || entry.trim().is_empty() {
+            None
+        } else {
+            Some((entry.to_string(), entry.to_ascii_lowercase()))
+        }
+    }
+
+    fn find_command_in_dir(&self, _dir: &str, _cmd: &str) -> Option<String> {
+        None
+    }
+}
+
+// ============================================================================
+// PRD Acceptance Tests
+// ============================================================================
+
+#[test]
+fn cross_profile_baseline_preserved_and_restored_on_deactivate() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+    let inspector = MockPathInspector;
+
+    // Initial user env: API_BASE_URL=local, EMPTY_VAR="", EXPAND_VAR=%APPDATA%\tools (REG_EXPAND_SZ)
+    env.set_user(RegistryValue::new_sz("API_BASE_URL", "local"));
+    env.set_user(RegistryValue::new_sz("EMPTY_VAR", ""));
+    env.set_user(RegistryValue::new_with_type(
+        "EXPAND_VAR",
+        RegType::ExpandSz,
+        r"%APPDATA%\tools",
+    ));
+    env.set_system(RegistryValue::new_sz("JAVA_HOME", r"C:\SystemJDK"));
+
+    let dev = storage
+        .create_profile(
+            "开发环境",
+            "",
+            "API_BASE_URL=dev\nDEV_FLAG=1\nJAVA_HOME=D:\\DevJDK\nEMPTY_VAR=nonempty\nEXPAND_VAR=literal",
+            vec![r"D:\Tools\jdk-21\bin".to_string()],
+        )
+        .unwrap();
+    let staging = storage
+        .create_profile("联调环境", "", "API_BASE_URL=test", Vec::new())
+        .unwrap();
+
+    // 1. Apply Dev
+    let PlanResult::Ready(plan_dev) =
+        plan_apply_profile(&dev, None, &env, &inspector).unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    let out1 = execute_plan(
+        &plan_dev,
+        HistoryActionKind::Apply,
+        "apply dev".into(),
+        &env,
+        &storage,
+    )
+    .unwrap();
+    assert!(out1.error_message.is_none());
+    assert_eq!(
+        env.read_user_value("API_BASE_URL").unwrap().display(),
+        "dev"
+    );
+    assert_eq!(env.read_user_value("DEV_FLAG").unwrap().display(), "1");
+    assert_eq!(
+        env.read_user_value("JAVA_HOME").unwrap().display(),
+        r"D:\DevJDK"
+    );
+    // System JAVA_HOME remains untouched
+    assert_eq!(
+        env.read_system_value("JAVA_HOME").unwrap().display(),
+        r"C:\SystemJDK"
+    );
+
+    // 2. Switch to Staging -> API_BASE_URL becomes `test`, DEV_FLAG & JAVA_HOME & Path restored!
+    let applied_dev = storage.load_applied_state().unwrap().unwrap();
+    let PlanResult::Ready(plan_stg) =
+        plan_apply_profile(&staging, Some(&applied_dev), &env, &inspector).unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    execute_plan(
+        &plan_stg,
+        HistoryActionKind::Apply,
+        "apply staging".into(),
+        &env,
+        &storage,
+    )
+    .unwrap();
+
+    assert_eq!(
+        env.read_user_value("API_BASE_URL").unwrap().display(),
+        "test"
+    );
+    assert!(env.read_user_value("DEV_FLAG").unwrap().is_missing());
+    assert!(env.read_user_value("JAVA_HOME").unwrap().is_missing());
+    assert!(env.read_user_value("Path").unwrap().is_missing());
+    // EMPTY_VAR restored to empty string (Present, not Missing!)
+    match env.read_user_value("EMPTY_VAR").unwrap() {
+        BaselineValue::Present(v) => assert_eq!(v.decode_string().as_deref(), Some("")),
+        BaselineValue::Missing => panic!("EMPTY_VAR must remain Present empty string"),
+    }
+    // EXPAND_VAR restored with exact REG_EXPAND_SZ type
+    match env.read_user_value("EXPAND_VAR").unwrap() {
+        BaselineValue::Present(v) => {
+            assert_eq!(v.reg_type, RegType::ExpandSz);
+            assert_eq!(v.decode_string().as_deref(), Some(r"%APPDATA%\tools"));
+        }
+        BaselineValue::Missing => panic!("EXPAND_VAR must be restored"),
+    }
+
+    // 3. Deactivate Staging -> API_BASE_URL restored to original `local`!
+    let applied_stg = storage.load_applied_state().unwrap().unwrap();
+    let PlanResult::Ready(plan_off) = plan_deactivate(&applied_stg, &env).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(
+        &plan_off,
+        HistoryActionKind::Deactivate,
+        "deactivate".into(),
+        &env,
+        &storage,
+    )
+    .unwrap();
+
+    assert_eq!(
+        env.read_user_value("API_BASE_URL").unwrap().display(),
+        "local"
+    );
+    assert!(storage.load_applied_state().unwrap().is_none());
+}
+
+#[test]
+fn external_conflict_detection_and_keep_external_resolution() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+    let inspector = MockPathInspector;
+
+    env.set_user(RegistryValue::new_sz("KEY_A", "orig_a"));
+    env.set_user(RegistryValue::new_sz("KEY_B", "orig_b"));
+
+    let p1 = storage
+        .create_profile("P1", "", "KEY_A=p1_a\nKEY_B=p1_b", Vec::new())
+        .unwrap();
+    let p2 = storage
+        .create_profile("P2", "", "KEY_A=p2_a", Vec::new())
+        .unwrap();
+
+    let PlanResult::Ready(plan1) = plan_apply_profile(&p1, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(&plan1, HistoryActionKind::Apply, "p1".into(), &env, &storage).unwrap();
+
+    // External tool modifies KEY_A
+    env.set_user(RegistryValue::new_sz("KEY_A", "external_val"));
+
+    // Attempting to switch to P2 must detect conflict on KEY_A
+    let applied = storage.load_applied_state().unwrap().unwrap();
+    match plan_apply_profile(&p2, Some(&applied), &env, &inspector).unwrap() {
+        PlanResult::Conflicts(c) => {
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].key, "KEY_A");
+        }
+        PlanResult::Ready(_) => panic!("must detect conflict"),
+    }
+
+    // Resolve by deactivating & keeping external change: KEY_B restored to orig_b, KEY_A stays external_val
+    let res = resolve_conflicts_deactivate_keep_external(&applied, &env, &storage).unwrap();
+    assert!(res.applied.is_none());
+    assert_eq!(
+        env.read_user_value("KEY_A").unwrap().display(),
+        "external_val"
+    );
+    assert_eq!(env.read_user_value("KEY_B").unwrap().display(), "orig_b");
+}
+
+#[test]
+fn mid_batch_write_failure_rolls_back_previous_keys() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+    let inspector = MockPathInspector;
+
+    env.set_user(RegistryValue::new_sz("AAA", "old_a"));
+    env.set_user(RegistryValue::new_sz("BBB", "old_b"));
+
+    let p = storage
+        .create_profile("FailTest", "", "AAA=new_a\nBBB=new_b", Vec::new())
+        .unwrap();
+    let PlanResult::Ready(plan) = plan_apply_profile(&p, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+
+    // Inject failure on BBB (2nd key in sorted order)
+    env.fail_writes_to(Some("BBB"));
+    let out = execute_plan(&plan, HistoryActionKind::Apply, "fail".into(), &env, &storage).unwrap();
+    assert!(out.rollback_performed);
+    assert!(out.error_message.is_some());
+    // AAA must be rolled back to old_a!
+    assert_eq!(env.read_user_value("AAA").unwrap().display(), "old_a");
+    assert_eq!(env.read_user_value("BBB").unwrap().display(), "old_b");
+    assert!(storage.load_pending_recovery().unwrap().is_none());
+}
+
+#[test]
+fn crash_recovery_preserves_subsequent_external_modification() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+
+    // Simulate state after crash: KEY1=after1, KEY2=external_after_crash
+    env.set_user(RegistryValue::new_sz("KEY1", "after1"));
+    env.set_user(RegistryValue::new_sz("KEY2", "external_after_crash"));
+
+    let pending = PendingRecovery {
+        id: "rec-1".into(),
+        operation: "simulated crash".into(),
+        previous_applied: None,
+        target_applied: None,
+        intents: vec![
+            WriteIntent {
+                normalized_key: "KEY1".into(),
+                display_key: "KEY1".into(),
+                before: BaselineValue::Present(RegistryValue::new_sz("KEY1", "before1")),
+                after: BaselineValue::Present(RegistryValue::new_sz("KEY1", "after1")),
+                attempted: true,
+            },
+            WriteIntent {
+                normalized_key: "KEY2".into(),
+                display_key: "KEY2".into(),
+                before: BaselineValue::Present(RegistryValue::new_sz("KEY2", "before2")),
+                after: BaselineValue::Present(RegistryValue::new_sz("KEY2", "after2")),
+                attempted: true,
+            },
+        ],
+        created_at: chrono::Utc::now(),
+        last_error: None,
+    };
+
+    let outcome = recover_pending(&pending, &env, &storage).unwrap();
+    assert!(!outcome.resolved);
+    assert_eq!(outcome.conflicts.len(), 1);
+    assert_eq!(outcome.conflicts[0].key, "KEY2");
+    // KEY1 rolled back, KEY2 preserved!
+    assert_eq!(env.read_user_value("KEY1").unwrap().display(), "before1");
+    assert_eq!(
+        env.read_user_value("KEY2").unwrap().display(),
+        "external_after_crash"
+    );
+}
+
+#[test]
+fn stale_preview_and_quick_switch_confirmation_gating() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+    let inspector = MockPathInspector;
+
+    let p = storage
+        .create_profile("Quick", "", "FOO=bar", Vec::new())
+        .unwrap();
+
+    // First apply -> no saved confirmation yet
+    let PlanResult::Ready(plan1) = plan_apply_profile(&p, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    assert!(!can_quick_switch(
+        &plan1,
+        storage.load_confirmation(&p.id).unwrap().as_ref()
+    ));
+
+    // Modify FOO externally after preview -> StalePreview!
+    env.set_user(RegistryValue::new_sz("FOO", "external"));
+    let err = execute_plan(&plan1, HistoryActionKind::Apply, "stale".into(), &env, &storage)
+        .unwrap_err();
+    assert!(matches!(err, EngineError::StalePreview));
+
+    // Re-plan and execute
+    let PlanResult::Ready(plan2) = plan_apply_profile(&p, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(&plan2, HistoryActionKind::Apply, "ok".into(), &env, &storage).unwrap();
+
+    // Deactivate then re-plan -> matches saved confirmation -> can_quick_switch == true!
+    let applied = storage.load_applied_state().unwrap().unwrap();
+    let PlanResult::Ready(off) = plan_deactivate(&applied, &env).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(&off, HistoryActionKind::Deactivate, "off".into(), &env, &storage).unwrap();
+
+    let PlanResult::Ready(plan3) = plan_apply_profile(&p, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    assert!(can_quick_switch(
+        &plan3,
+        storage.load_confirmation(&p.id).unwrap().as_ref()
+    ));
+
+    // Edit profile -> bumps revision -> can_quick_switch == false!
+    let p_v2 = storage
+        .update_profile_content(
+            &p.id,
+            "FOO=baz",
+            Vec::new(),
+            HistoryActionKind::ProfileEdit,
+            None,
+        )
+        .unwrap();
+    let PlanResult::Ready(plan4) = plan_apply_profile(&p_v2, None, &env, &inspector).unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    assert!(!can_quick_switch(
+        &plan4,
+        storage.load_confirmation(&p.id).unwrap().as_ref()
+    ));
+}
+
+#[test]
+fn manual_backup_and_history_restore_flow() {
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    let env = MockEnvStore::new();
+    let inspector = MockPathInspector;
+
+    let p = storage
+        .create_profile("Dev", "", "API=v1", Vec::new())
+        .unwrap();
+    let PlanResult::Ready(plan1) = plan_apply_profile(&p, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(&plan1, HistoryActionKind::Apply, "apply v1".into(), &env, &storage).unwrap();
+
+    // Create manual backup while API=v1
+    let applied = storage.load_applied_state().unwrap();
+    let snap = build_manual_backup_snapshot(applied.as_ref(), &env).unwrap();
+    let entry = storage.save_manual_backup(&snap).unwrap();
+
+    // Update profile to API=v2 and apply
+    let p2 = storage
+        .update_profile_content(&p.id, "API=v2", Vec::new(), HistoryActionKind::ProfileEdit, None)
+        .unwrap();
+    let PlanResult::Ready(plan2) =
+        plan_apply_profile(&p2, applied.as_ref(), &env, &inspector).unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    execute_plan(&plan2, HistoryActionKind::Apply, "apply v2".into(), &env, &storage).unwrap();
+    assert_eq!(env.read_user_value("API").unwrap().display(), "v2");
+
+    // Restore manual backup -> API goes back to v1!
+    let backup = storage
+        .load_backup(entry.backup_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    let BackupPayload::UserEnvSnapshot { values, .. } = backup else {
+        panic!("expected UserEnvSnapshot");
+    };
+    let applied2 = storage.load_applied_state().unwrap();
+    let PlanResult::Ready(restore_plan) =
+        plan_restore_env_backup(&values, applied2.as_ref(), &env).unwrap()
+    else {
+        panic!("expected Ready");
+    };
+    execute_plan(
+        &restore_plan,
+        HistoryActionKind::EnvRestore,
+        "restore".into(),
+        &env,
+        &storage,
+    )
+    .unwrap();
+    assert_eq!(env.read_user_value("API").unwrap().display(), "v1");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_pqc_dpapi_and_isolated_registry_and_50_var_benchmark() {
+    use switchenv::platform::windows::{
+        read_fresh_user_env_block, DpapiCrypto, WindowsEnvStore, WindowsPathInspector,
+    };
+    use switchenv::storage::pqc::PqcEnvelopeCrypto;
+    use uuid::Uuid;
+
+    // 1. Real Windows DPAPI + NIST FIPS 203 ML-KEM-1024 + AES-256-GCM round-trip & persistence
+    let dpapi = Arc::new(DpapiCrypto);
+    let temp_key_path = std::env::temp_dir().join(format!("switchenv_pqc_test_{}.key", Uuid::new_v4()));
+    let pqc1 = Arc::new(PqcEnvelopeCrypto::load_or_create(&temp_key_path, dpapi.clone()).unwrap());
+    let ct = pqc1.encrypt(b"secret-api-token-123").unwrap();
+    assert!(PqcEnvelopeCrypto::is_pqc_envelope(&ct));
+    assert_ne!(ct, b"secret-api-token-123");
+
+    // Reload keypair from disk (DPAPI-protected) and decrypt
+    let pqc2 = Arc::new(PqcEnvelopeCrypto::load_or_create(&temp_key_path, dpapi.clone()).unwrap());
+    let pt = pqc2.decrypt(&ct).unwrap();
+    assert_eq!(pt, b"secret-api-token-123");
+
+    // Transparent legacy DPAPI fallback works too
+    let legacy_ct = dpapi.encrypt(b"legacy-dpapi-value").unwrap();
+    assert!(!PqcEnvelopeCrypto::is_pqc_envelope(&legacy_ct));
+    assert_eq!(pqc2.decrypt(&legacy_ct).unwrap(), b"legacy-dpapi-value");
+    let _ = std::fs::remove_file(&temp_key_path);
+
+    // 2. Real CreateEnvironmentBlock(bInherit=FALSE) returns non-empty env
+    let block = read_fresh_user_env_block().unwrap();
+    assert!(!block.is_empty());
+
+    // 3. Real Windows isolated HKCU test subkey + 50-variable switch latency benchmark with PQC storage
+    let test_subkey = format!("Software\\SwitchEnvTest_{}", Uuid::new_v4());
+    let env = WindowsEnvStore::with_custom_user_subkey(&test_subkey);
+    let storage = Storage::open_in_memory(pqc2).unwrap();
+    let inspector = WindowsPathInspector;
+
+    let mut lines = Vec::new();
+    for i in 0..50 {
+        lines.push(format!("SWITCHENV_BENCH_{:02}=value_{:02}", i, i));
+    }
+    let prof = storage
+        .create_profile("Bench50", "", &lines.join("\n"), Vec::new())
+        .unwrap();
+
+    let start = Instant::now();
+    let PlanResult::Ready(plan) = plan_apply_profile(&prof, None, &env, &inspector).unwrap() else {
+        panic!("expected Ready");
+    };
+    let out = execute_plan(
+        &plan,
+        HistoryActionKind::Apply,
+        "bench50".into(),
+        &env,
+        &storage,
+    )
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(out.error_message.is_none());
+    let limit_ms = if cfg!(debug_assertions) { 3000 } else { 1000 };
+    assert!(
+        elapsed.as_millis() < limit_ms,
+        "50-var switch took {}ms (target < {}ms)",
+        elapsed.as_millis(),
+        limit_ms
+    );
+
+    // Deactivate & clean up test subkey
+    let applied = storage.load_applied_state().unwrap().unwrap();
+    let PlanResult::Ready(off) = plan_deactivate(&applied, &env).unwrap() else {
+        panic!("expected Ready");
+    };
+    execute_plan(&off, HistoryActionKind::Deactivate, "off".into(), &env, &storage).unwrap();
+    assert!(env.list_user_values().unwrap().is_empty());
+
+    // Clean up empty test registry key
+    unsafe {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{RegDeleteKeyW, HKEY_CURRENT_USER};
+        let wide: Vec<u16> = OsStr::new(&test_subkey)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()));
+    }
+}

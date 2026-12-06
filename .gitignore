@@ -1,0 +1,5 @@
+/target/
+/design/
+*.pdb
+*.log
+desg
