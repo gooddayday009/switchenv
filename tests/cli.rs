@@ -550,6 +550,10 @@ fn cli_records_self_read_audit_logs_without_leaking_secret_values() {
         "SECRET_TOKEN_KEY",
         "TOP_SECRET_VALUE_999",
     ));
+    env.set_user(RegistryValue::new_sz(
+        "ALIYUN_ACCESS_ID",
+        "ALIYUN_SECRET_VAL_777",
+    ));
     env.set_system(RegistryValue::new_sz(
         "JAVA_HOME",
         r"C:\Java\SystemJdk_SecretPath",
@@ -559,18 +563,20 @@ fn cli_records_self_read_audit_logs_without_leaking_secret_values() {
         .create_profile(
             "联调方案",
             "",
-            "SECRET_TOKEN_KEY=NEW_SECRET_VAL_888\nJAVA_HOME=C:\\Java\\UserJdk",
+            "SECRET_TOKEN_KEY=NEW_SECRET_VAL_888\nALIYUN_ACCESS_ID=NEW_ALIYUN_666\nJAVA_HOME=C:\\Java\\UserJdk",
             Vec::new(),
         )
         .unwrap();
 
+    // 1. Before profile is applied (`--dry-run`), default rules monitor `key` and `aliyun`
+    //    while filtering out unwatched `JAVA_HOME`.
     let out = run(&storage, &env, &["use", "联调方案", "--dry-run"]);
     assert_eq!(out.exit_code, exit_code::OK);
 
     let logs = storage.list_env_access_logs(50, true).unwrap();
     assert!(
         !logs.is_empty(),
-        "CLI dry-run switch should record self-read audit entries"
+        "CLI dry-run switch should record matching self-read audit entries"
     );
     assert!(logs
         .iter()
@@ -578,17 +584,58 @@ fn cli_records_self_read_audit_logs_without_leaking_secret_values() {
     assert!(logs
         .iter()
         .any(|e| e.scope == switchenv::core::model::EnvScope::User
-            && e.target_key.contains("SECRET_TOKEN_KEY")));
-    assert!(logs
+            && e.target_key.contains("SECRET_TOKEN_KEY")
+            && e.target_key.contains("ALIYUN_ACCESS_ID")));
+    assert!(
+        !logs.iter().any(|e| e.target_key.contains("JAVA_HOME")),
+        "Unwatched key JAVA_HOME must be filtered out before the profile is enabled"
+    );
+
+    // 2. Apply `联调方案`: since `env_audit_watch_active_profile` defaults to true,
+    //    `JAVA_HOME` is now part of the active profile and MUST be monitored!
+    storage.clear_env_access_logs().unwrap();
+    let sw = run(&storage, &env, &["use", "联调方案"]);
+    assert_eq!(sw.exit_code, exit_code::OK);
+    storage.clear_env_access_logs().unwrap();
+
+    let st = run(&storage, &env, &["status"]);
+    assert_eq!(st.exit_code, exit_code::OK);
+    let logs_active = storage.list_env_access_logs(50, true).unwrap();
+    assert!(
+        logs_active
+            .iter()
+            .any(|e| e.target_key.contains("JAVA_HOME")),
+        "Active profile key JAVA_HOME must be monitored when watch_active_profile is ON"
+    );
+
+    // 3. Turn off `env_audit_watch_active_profile`: `JAVA_HOME` is filtered out again,
+    //    while `SECRET_TOKEN_KEY` and `ALIYUN_ACCESS_ID` still match built-in rules.
+    let mut s_no_prof = storage.load_settings().unwrap();
+    s_no_prof.env_audit_watch_active_profile = false;
+    storage.save_settings(&s_no_prof).unwrap();
+    storage.clear_env_access_logs().unwrap();
+
+    let st2 = run(&storage, &env, &["status"]);
+    assert_eq!(st2.exit_code, exit_code::OK);
+    let logs_no_prof = storage.list_env_access_logs(50, true).unwrap();
+    assert!(logs_no_prof
         .iter()
-        .any(|e| e.scope == switchenv::core::model::EnvScope::System
-            && e.target_key.contains("JAVA_HOME")));
+        .any(|e| e.target_key.contains("SECRET_TOKEN_KEY")
+            && e.target_key.contains("ALIYUN_ACCESS_ID")));
+    assert!(
+        !logs_no_prof
+            .iter()
+            .any(|e| e.target_key.contains("JAVA_HOME")),
+        "JAVA_HOME must stop being monitored when watch_active_profile is turned OFF"
+    );
 
     // Secret values must NEVER appear anywhere in any audit log field!
-    for entry in &logs {
+    for entry in logs.iter().chain(logs_active.iter()).chain(logs_no_prof.iter()) {
         let serialized = serde_json::to_string(entry).unwrap();
         assert!(!serialized.contains("TOP_SECRET_VALUE_999"));
+        assert!(!serialized.contains("ALIYUN_SECRET_VAL_777"));
         assert!(!serialized.contains("NEW_SECRET_VAL_888"));
+        assert!(!serialized.contains("NEW_ALIYUN_666"));
         assert!(!serialized.contains("SystemJdk_SecretPath"));
     }
 }

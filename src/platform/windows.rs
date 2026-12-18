@@ -1,5 +1,5 @@
 use crate::core::engine::{BroadcastResult, EngineError, EnvStore};
-use crate::core::model::{normalize_key, BaselineValue, RegType, RegistryValue};
+use crate::core::model::{normalize_key, BaselineValue, EnvScope, RegType, RegistryValue};
 use crate::core::path::{DirInspectError, DriveKind, InspectedDir, PathInspector};
 use crate::i18n::{is_en, tr};
 use crate::platform::{TrayEvent, TrayStateSnapshot};
@@ -144,6 +144,63 @@ impl CryptoProvider for DpapiCrypto {
 // ============================================================================
 // 2. WindowsEnvStore (Registry HKCU\Environment & HKLM\...\Environment)
 // ============================================================================
+
+/// Enumerate ONLY variable names (`lpData = None`) from `HKCU\Environment` or
+/// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`.
+/// Never reads or copies any environment variable values.
+pub fn list_env_registry_key_names(scope: EnvScope) -> Vec<String> {
+    let (root, subkey) = match scope {
+        EnvScope::User => (HKEY_CURRENT_USER, "Environment"),
+        EnvScope::System => (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    };
+    unsafe {
+        let subkey_w = to_wide_nul(subkey);
+        let mut hkey = HKEY::default();
+        let status = RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &mut hkey);
+        if status != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        let mut index = 0u32;
+        let mut name_buf = vec![0u16; 1024];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let st = RegEnumValueW(
+                hkey,
+                index,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if st == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if st == ERROR_MORE_DATA {
+                if name_buf.len() >= 65536 {
+                    break;
+                }
+                name_buf.resize((name_buf.len() * 2).min(65536), 0);
+                continue;
+            }
+            if st != ERROR_SUCCESS {
+                break;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if !name.trim().is_empty() {
+                names.push(name);
+            }
+            index += 1;
+        }
+        let _ = RegCloseKey(hkey);
+        names
+    }
+}
 
 pub struct WindowsEnvStore {
     user_subkey: String,

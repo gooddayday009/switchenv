@@ -1,7 +1,7 @@
 use crate::core::engine::{BroadcastResult, EngineError, EnvStore};
 use crate::core::model::{
     BaselineValue, EnvAccessCaptureChannel, EnvAccessKind, EnvAccessLogEntry, EnvAccessOrigin,
-    EnvScope, RegistryValue,
+    EnvScope, EnvWatchFilter, RegistryValue,
 };
 use crate::i18n::is_en;
 use crate::storage::Storage;
@@ -106,10 +106,12 @@ pub fn query_parent_process_info(_target_pid: u32) -> (Option<u32>, Option<Strin
 
 #[derive(Default)]
 struct ScopeReadBucket {
-    single_keys: BTreeSet<String>,
-    any_single_hit: bool,
-    enumerated_count: Option<u32>,
-    env_block_count: Option<u32>,
+    /// Variable key -> whether the read hit a non-missing value.
+    single_keys: BTreeMap<String, bool>,
+    /// `Some((total_count, all_read_key_names))`
+    enumerated: Option<(u32, Vec<String>)>,
+    /// `Some((total_count, all_read_key_names))`
+    env_block: Option<(u32, Vec<String>)>,
 }
 
 #[derive(Default)]
@@ -128,6 +130,7 @@ pub struct AuditedEnvStore<'a> {
     context_detail: String,
     is_background_check: bool,
     waker: Option<Waker>,
+    initial_active_keys_folded: BTreeSet<String>,
     acc: Mutex<BatchAccumulator>,
 }
 
@@ -139,6 +142,7 @@ impl<'a> AuditedEnvStore<'a> {
         is_background_check: bool,
         waker: Option<Waker>,
     ) -> Self {
+        let initial_active_keys_folded = storage.load_env_watch_filter().active_profile_keys_folded;
         Self {
             inner,
             storage,
@@ -146,6 +150,7 @@ impl<'a> AuditedEnvStore<'a> {
             context_detail: context_detail.into(),
             is_background_check,
             waker,
+            initial_active_keys_folded,
             acc: Mutex::new(BatchAccumulator::default()),
         }
     }
@@ -155,6 +160,7 @@ impl<'a> AuditedEnvStore<'a> {
         storage: &'a Storage,
         context_detail: impl Into<String>,
     ) -> Self {
+        let initial_active_keys_folded = storage.load_env_watch_filter().active_profile_keys_folded;
         Self {
             inner,
             storage,
@@ -162,6 +168,7 @@ impl<'a> AuditedEnvStore<'a> {
             context_detail: context_detail.into(),
             is_background_check: false,
             waker: None,
+            initial_active_keys_folded,
             acc: Mutex::new(BatchAccumulator::default()),
         }
     }
@@ -173,6 +180,15 @@ impl<'a> AuditedEnvStore<'a> {
         }
         guard.flushed = true;
 
+        // Union pre-operation and post-operation active profile keys so both `use` (activating)
+        // and `off` (deactivating) match the profile's keys when `watch_active_profile` is enabled.
+        let mut filter = self.storage.load_env_watch_filter();
+        if filter.watch_active_profile {
+            filter
+                .active_profile_keys_folded
+                .extend(self.initial_active_keys_folded.iter().cloned());
+        }
+
         let proc_meta = current_self_process_meta();
         let now = Utc::now();
         let mut entries = Vec::new();
@@ -180,6 +196,7 @@ impl<'a> AuditedEnvStore<'a> {
         Self::drain_bucket(
             &guard.system,
             EnvScope::System,
+            &filter,
             self.origin,
             &self.context_detail,
             self.is_background_check,
@@ -190,6 +207,7 @@ impl<'a> AuditedEnvStore<'a> {
         Self::drain_bucket(
             &guard.user,
             EnvScope::User,
+            &filter,
             self.origin,
             &self.context_detail,
             self.is_background_check,
@@ -217,6 +235,7 @@ impl<'a> AuditedEnvStore<'a> {
     fn drain_bucket(
         bucket: &ScopeReadBucket,
         scope: EnvScope,
+        filter: &EnvWatchFilter,
         origin: EnvAccessOrigin,
         context_detail: &str,
         is_background_check: bool,
@@ -224,75 +243,121 @@ impl<'a> AuditedEnvStore<'a> {
         now: chrono::DateTime<Utc>,
         out: &mut Vec<EnvAccessLogEntry>,
     ) {
-        if let Some(count) = bucket.env_block_count {
-            out.push(EnvAccessLogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: now,
-                scope,
-                origin,
-                channel: EnvAccessCaptureChannel::SelfHook,
-                access_kind: EnvAccessKind::EnvBlock,
-                target_key: "* (CreateEnvironmentBlock)".to_string(),
-                item_count: count.max(1),
-                process_id: proc_meta.pid,
-                process_name: proc_meta.name.clone(),
-                process_path: proc_meta.path.clone(),
-                parent_pid: proc_meta.parent_pid,
-                parent_name: proc_meta.parent_name.clone(),
-                hit: true,
-                detail: context_detail.to_string(),
-                is_background_check,
-                event_record_id: None,
-            });
+        if let Some((count, ref raw_keys)) = bucket.env_block {
+            // Effective env block merges System & User scopes
+            let matched_opt = if !filter.filter_enabled {
+                Some(Vec::new())
+            } else {
+                let mut matched: Vec<String> = raw_keys
+                    .iter()
+                    .filter(|k| {
+                        filter.matches_key(EnvScope::User, k)
+                            || filter.matches_key(EnvScope::System, k)
+                    })
+                    .cloned()
+                    .collect();
+                matched.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+                matched.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                if matched.is_empty() {
+                    None
+                } else {
+                    Some(matched)
+                }
+            };
+
+            if let Some(matched) = matched_opt {
+                let (target_key, item_count) = filter.format_wildcard_target(
+                    &matched,
+                    "* (CreateEnvironmentBlock)",
+                    count.max(1),
+                );
+                out.push(EnvAccessLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    scope,
+                    origin,
+                    channel: EnvAccessCaptureChannel::SelfHook,
+                    access_kind: EnvAccessKind::EnvBlock,
+                    target_key,
+                    item_count,
+                    process_id: proc_meta.pid,
+                    process_name: proc_meta.name.clone(),
+                    process_path: proc_meta.path.clone(),
+                    parent_pid: proc_meta.parent_pid,
+                    parent_name: proc_meta.parent_name.clone(),
+                    hit: true,
+                    detail: context_detail.to_string(),
+                    is_background_check,
+                    event_record_id: None,
+                });
+            }
         }
 
-        if let Some(count) = bucket.enumerated_count {
-            out.push(EnvAccessLogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: now,
-                scope,
-                origin,
-                channel: EnvAccessCaptureChannel::SelfHook,
-                access_kind: EnvAccessKind::Enumerate,
-                target_key: "*".to_string(),
-                item_count: count.max(1),
-                process_id: proc_meta.pid,
-                process_name: proc_meta.name.clone(),
-                process_path: proc_meta.path.clone(),
-                parent_pid: proc_meta.parent_pid,
-                parent_name: proc_meta.parent_name.clone(),
-                hit: count > 0,
-                detail: context_detail.to_string(),
-                is_background_check,
-                event_record_id: None,
-            });
+        if let Some((count, ref raw_keys)) = bucket.enumerated {
+            if let Some(matched) =
+                filter.match_enumerated_keys(scope, raw_keys.iter().map(|s| s.as_str()))
+            {
+                let (target_key, item_count) =
+                    filter.format_wildcard_target(&matched, "*", count.max(1));
+                out.push(EnvAccessLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    scope,
+                    origin,
+                    channel: EnvAccessCaptureChannel::SelfHook,
+                    access_kind: EnvAccessKind::Enumerate,
+                    target_key,
+                    item_count,
+                    process_id: proc_meta.pid,
+                    process_name: proc_meta.name.clone(),
+                    process_path: proc_meta.path.clone(),
+                    parent_pid: proc_meta.parent_pid,
+                    parent_name: proc_meta.parent_name.clone(),
+                    hit: count > 0,
+                    detail: context_detail.to_string(),
+                    is_background_check,
+                    event_record_id: None,
+                });
+            }
         } else if !bucket.single_keys.is_empty() {
-            let total = bucket.single_keys.len();
-            let preview: Vec<&str> = bucket.single_keys.iter().take(4).map(|s| s.as_str()).collect();
-            let target_key = if total <= 4 {
-                preview.join(", ")
-            } else {
-                format!("{} (+{})", preview.join(", "), total - 4)
-            };
-            out.push(EnvAccessLogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: now,
-                scope,
-                origin,
-                channel: EnvAccessCaptureChannel::SelfHook,
-                access_kind: EnvAccessKind::SingleKey,
-                target_key,
-                item_count: total as u32,
-                process_id: proc_meta.pid,
-                process_name: proc_meta.name.clone(),
-                process_path: proc_meta.path.clone(),
-                parent_pid: proc_meta.parent_pid,
-                parent_name: proc_meta.parent_name.clone(),
-                hit: bucket.any_single_hit,
-                detail: context_detail.to_string(),
-                is_background_check,
-                event_record_id: None,
-            });
+            let mut matched_keys = Vec::new();
+            let mut any_hit = false;
+            for (k, hit) in &bucket.single_keys {
+                if filter.matches_key(scope, k) {
+                    matched_keys.push(k.as_str());
+                    if *hit {
+                        any_hit = true;
+                    }
+                }
+            }
+            if !matched_keys.is_empty() {
+                let total = matched_keys.len();
+                let preview: Vec<&str> = matched_keys.iter().take(4).copied().collect();
+                let target_key = if total <= 4 {
+                    preview.join(", ")
+                } else {
+                    format!("{} (+{})", preview.join(", "), total - 4)
+                };
+                out.push(EnvAccessLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: now,
+                    scope,
+                    origin,
+                    channel: EnvAccessCaptureChannel::SelfHook,
+                    access_kind: EnvAccessKind::SingleKey,
+                    target_key,
+                    item_count: total as u32,
+                    process_id: proc_meta.pid,
+                    process_name: proc_meta.name.clone(),
+                    process_path: proc_meta.path.clone(),
+                    parent_pid: proc_meta.parent_pid,
+                    parent_name: proc_meta.parent_name.clone(),
+                    hit: any_hit,
+                    detail: context_detail.to_string(),
+                    is_background_check,
+                    event_record_id: None,
+                });
+            }
         }
     }
 }
@@ -308,10 +373,12 @@ impl EnvStore for AuditedEnvStore<'_> {
         let res = self.inner.read_user_value(key);
         if let Ok(ref val) = res {
             let mut g = self.acc.lock().unwrap();
-            g.user.single_keys.insert(key.to_string());
-            if !val.is_missing() {
-                g.user.any_single_hit = true;
-            }
+            let hit = !val.is_missing();
+            g.user
+                .single_keys
+                .entry(key.to_string())
+                .and_modify(|h| *h |= hit)
+                .or_insert(hit);
         }
         res
     }
@@ -320,10 +387,12 @@ impl EnvStore for AuditedEnvStore<'_> {
         let res = self.inner.read_system_value(key);
         if let Ok(ref val) = res {
             let mut g = self.acc.lock().unwrap();
-            g.system.single_keys.insert(key.to_string());
-            if !val.is_missing() {
-                g.system.any_single_hit = true;
-            }
+            let hit = !val.is_missing();
+            g.system
+                .single_keys
+                .entry(key.to_string())
+                .and_modify(|h| *h |= hit)
+                .or_insert(hit);
         }
         res
     }
@@ -332,7 +401,8 @@ impl EnvStore for AuditedEnvStore<'_> {
         let res = self.inner.list_user_values();
         if let Ok(ref map) = res {
             let mut g = self.acc.lock().unwrap();
-            g.user.enumerated_count = Some(map.len() as u32);
+            let keys: Vec<String> = map.values().map(|v| v.name.clone()).collect();
+            g.user.enumerated = Some((map.len() as u32, keys));
         }
         res
     }
@@ -341,7 +411,8 @@ impl EnvStore for AuditedEnvStore<'_> {
         let res = self.inner.list_system_values();
         if let Ok(ref map) = res {
             let mut g = self.acc.lock().unwrap();
-            g.system.enumerated_count = Some(map.len() as u32);
+            let keys: Vec<String> = map.values().map(|v| v.name.clone()).collect();
+            g.system.enumerated = Some((map.len() as u32, keys));
         }
         res
     }
@@ -370,7 +441,8 @@ impl EnvStore for AuditedEnvStore<'_> {
         let res = self.inner.read_effective_env_block();
         if let Ok(ref map) = res {
             let mut g = self.acc.lock().unwrap();
-            g.user.env_block_count = Some(map.len() as u32);
+            let keys: Vec<String> = map.keys().cloned().collect();
+            g.user.env_block = Some((map.len() as u32, keys));
         }
         res
     }
@@ -384,6 +456,41 @@ pub fn record_verification_terminal_env_read(
     hit: bool,
     waker: Option<&Waker>,
 ) {
+    let filter = storage.load_env_watch_filter();
+    let (target_key, item_count) = if filter.filter_enabled {
+        #[cfg(windows)]
+        let matched = {
+            use crate::platform::windows::list_env_registry_key_names;
+            let sys_keys = list_env_registry_key_names(EnvScope::System);
+            let usr_keys = list_env_registry_key_names(EnvScope::User);
+            let mut m = Vec::new();
+            if let Some(ms) = filter.match_enumerated_keys(
+                EnvScope::System,
+                sys_keys.iter().map(|s| s.as_str()),
+            ) {
+                m.extend(ms);
+            }
+            if let Some(mu) = filter.match_enumerated_keys(
+                EnvScope::User,
+                usr_keys.iter().map(|s| s.as_str()),
+            ) {
+                m.extend(mu);
+            }
+            m.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            m.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            m
+        };
+        #[cfg(not(windows))]
+        let matched: Vec<String> = Vec::new();
+
+        if matched.is_empty() {
+            return;
+        }
+        filter.format_wildcard_target(&matched, "* (CreateEnvironmentBlock)", 1)
+    } else {
+        ("* (CreateEnvironmentBlock)".to_string(), 1)
+    };
+
     let proc_meta = current_self_process_meta();
     let detail = match active_profile {
         Some(name) => {
@@ -408,8 +515,8 @@ pub fn record_verification_terminal_env_read(
         origin: EnvAccessOrigin::SelfTerminal,
         channel: EnvAccessCaptureChannel::SelfHook,
         access_kind: EnvAccessKind::EnvBlock,
-        target_key: "* (CreateEnvironmentBlock)".to_string(),
-        item_count: 1,
+        target_key,
+        item_count,
         process_id: proc_meta.pid,
         process_name: proc_meta.name.clone(),
         process_path: proc_meta.path.clone(),

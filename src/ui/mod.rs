@@ -7,8 +7,8 @@ use undo::TextUndoHistory;
 use crate::core::engine::SwitchPlan;
 use crate::core::model::{
     AppSettings, AppearanceSetting, AppliedState, BackupPayload, CloseBehavior, ConflictItem,
-    EnvAccessLogEntry, EnvAuditEngineStatus, EnvScope, HistoryActionKind, HistoryEntry,
-    PendingRecovery, Profile, RegType, VarAction,
+    EnvAccessLogEntry, EnvAuditEngineStatus, EnvKeyMatchMode, EnvRuleScope, EnvScope,
+    HistoryActionKind, HistoryEntry, PendingRecovery, Profile, RegType, VarAction,
 };
 use crate::core::parser::{
     format_profile_text, parse_path_text, parse_profile_text_with_path, remove_key_from_text,
@@ -540,6 +540,11 @@ pub struct SwitchEnvApp {
     pub env_audit_scope_filter: EnvAuditScopeFilter,
     pub env_audit_search: String,
     pub env_audit_selected_id: Option<String>,
+    pub env_audit_rules_expanded: bool,
+    pub env_audit_new_rule_scope: EnvRuleScope,
+    pub env_audit_new_rule_mode: EnvKeyMatchMode,
+    pub env_audit_new_rule_pattern: String,
+    pub env_audit_rule_error: Option<String>,
 
     // Dialog triggers & state
     pub open_notes_dialog: bool,
@@ -646,6 +651,11 @@ impl SwitchEnvApp {
             env_audit_scope_filter: EnvAuditScopeFilter::All,
             env_audit_search: String::new(),
             env_audit_selected_id: None,
+            env_audit_rules_expanded: false,
+            env_audit_new_rule_scope: EnvRuleScope::Both,
+            env_audit_new_rule_mode: EnvKeyMatchMode::Contains,
+            env_audit_new_rule_pattern: String::new(),
+            env_audit_rule_error: None,
             open_notes_dialog: false,
             open_settings_dialog: false,
             open_restore_dialog: false,
@@ -692,6 +702,9 @@ impl SwitchEnvApp {
         self.history.clear();
         self.env_audit_logs.clear();
         self.env_audit_selected_id = None;
+        self.env_audit_rules_expanded = false;
+        self.env_audit_new_rule_pattern.clear();
+        self.env_audit_rule_error = None;
         self.selected_profile_id = None;
 
         for (_, mut draft_val) in self.drafts.drain() {

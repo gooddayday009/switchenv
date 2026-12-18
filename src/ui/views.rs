@@ -1,6 +1,8 @@
 use crate::core::model::{
-    normalize_key, AppearanceSetting, BackupPayload, BaselineValue, CloseBehavior, DiffCategory,
-    EnvAccessKind, EnvAccessOrigin, EnvScope, HistoryActionKind, RegType, VarAction,
+    default_env_audit_watch_rules, normalize_key, AppearanceSetting, BackupPayload, BaselineValue,
+    CloseBehavior, DiffCategory, EnvAccessCaptureChannel, EnvAccessKind, EnvAccessOrigin,
+    EnvAuditWatchRule, EnvKeyMatchMode, EnvRuleScope, EnvScope, HistoryActionKind, RegType,
+    VarAction,
 };
 use crate::core::parser::parse_profile_text_with_path;
 use crate::core::path::{split_path_raw, PathEntryStatus};
@@ -2551,6 +2553,9 @@ pub fn render_env_audit(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             });
     }
 
+    // Watch Range & Key Match Rules Panel (always visible summary + expandable rule editor)
+    render_env_audit_watch_rules_panel(app, ui, compact);
+
     // Filter controls: Origin tabs + Scope tabs + Search input
     let render_origin_tabs = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
         ui.row()
@@ -2694,14 +2699,22 @@ pub fn render_env_audit(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         .collect();
 
     if filtered.is_empty() {
+        let desc = if app.settings.env_audit_filter_enabled {
+            tr(
+                "当前已开启「仅监控匹配 Key」：仅当外部程序或本程序读取符合上方匹配规则或已启用环境方案的变量名时才会记录，常规系统噪音变量已自动过滤。",
+                "\"Monitor Matching Keys Only\" is active: only reads matching your watch rules or active profile keys are recorded; unrelated OS noise is filtered out.",
+            )
+        } else {
+            tr(
+                "当外部程序或本程序读取系统级（HKLM）或用户级（HKCU）Environment 注册表键时将自动记录在此处。",
+                "Reads against System (HKLM) or User (HKCU) Environment registry keys will appear here automatically.",
+            )
+        };
         ui.empty(tr(
             "暂无匹配的环境变量读取审计记录",
             "No matching environment read audit entries",
         ))
-        .description(tr(
-            "当外部程序或本程序读取系统级（HKLM）或用户级（HKCU）Environment 注册表键时将自动记录在此处。",
-            "Reads against System (HKLM) or User (HKCU) Environment registry keys will appear here automatically.",
-        ));
+        .description(desc);
         return;
     }
 
@@ -2842,10 +2855,36 @@ pub fn render_env_audit(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 let proc_disp = format!("{} #{}", entry.process_name, entry.process_id);
                 let mode_summary = match entry.access_kind {
                     EnvAccessKind::Enumerate if entry.item_count > 1 => {
-                        if is_en() {
-                            format!("* · {} ({} calls)", entry.access_kind.label(), entry.item_count)
+                        if entry.channel == EnvAccessCaptureChannel::KernelEtw {
+                            if is_en() {
+                                format!(
+                                    "{} · {} ({} calls)",
+                                    entry.target_key,
+                                    entry.access_kind.label(),
+                                    entry.item_count
+                                )
+                            } else {
+                                format!(
+                                    "{} · {}（聚合 {} 次）",
+                                    entry.target_key,
+                                    entry.access_kind.label(),
+                                    entry.item_count
+                                )
+                            }
+                        } else if is_en() {
+                            format!(
+                                "{} · {} ({} keys)",
+                                entry.target_key,
+                                entry.access_kind.label(),
+                                entry.item_count
+                            )
                         } else {
-                            format!("* · {}（聚合 {} 次）", entry.access_kind.label(), entry.item_count)
+                            format!(
+                                "{} · {}（{} 键）",
+                                entry.target_key,
+                                entry.access_kind.label(),
+                                entry.item_count
+                            )
                         }
                     }
                     _ if entry.item_count > 1 => {
@@ -2972,6 +3011,499 @@ pub fn render_env_audit(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 
     if let Some(sel_id) = next_selected {
         app.env_audit_selected_id = Some(sel_id);
+    }
+}
+
+fn render_env_audit_watch_rules_panel(app: &mut SwitchEnvApp, ui: &mut Ui<'_>, compact: bool) {
+    let theme = ui.theme();
+    let mut settings_changed = false;
+    let enabled_rule_count = app
+        .settings
+        .env_audit_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+
+    let active_profile_info: Option<(String, Vec<String>)> = app.applied.as_ref().map(|a| {
+        let keys: Vec<String> = a.managed_keys.values().map(|m| m.key.clone()).collect();
+        (a.profile_name.clone(), keys)
+    });
+
+    ui.column()
+        .w_fill()
+        .rounded(6)
+        .border(1, theme.border)
+        .bg(theme.surface)
+        .children(|ui| {
+            // 1. Always-visible summary bar
+            let toggle_lbl = if app.env_audit_rules_expanded {
+                tr("收起规则设置", "Hide Watch Rules").to_string()
+            } else if is_en() {
+                format!("Watch Rules ({})", enabled_rule_count)
+            } else {
+                format!("配置监控规则 ({})", enabled_rule_count)
+            };
+
+            if compact {
+                ui.column().w_fill().p(9).gap(6).children(|ui| {
+                    ui.row().w_fill().center().gap(6).children(|ui| {
+                        ui.text(tr("监控范围：", "Watch Scope:")).text_sm().muted();
+                        if app.settings.env_audit_filter_enabled {
+                            ui.badge(tr("仅监控匹配 Key", "Filtered Keys")).primary();
+                        } else {
+                            ui.badge(tr("监控全部 Key", "All Keys")).warning();
+                        }
+                        ui.spacer();
+                        let tbtn = ui.button(&toggle_lbl).small();
+                        let tbtn = if app.env_audit_rules_expanded {
+                            tbtn.primary()
+                        } else {
+                            tbtn.ghost()
+                        };
+                        if tbtn.clicked() {
+                            app.env_audit_rules_expanded = !app.env_audit_rules_expanded;
+                            app.env_audit_rule_error = None;
+                        }
+                    });
+
+                    if app.settings.env_audit_filter_enabled {
+                        ui.row().w_fill().center().gap(6).children(|ui| {
+                            if ui
+                                .switch(
+                                    &mut app.settings.env_audit_watch_active_profile,
+                                    tr("环境方案启用的都监控", "Watch Active Profile Keys"),
+                                )
+                                .changed()
+                            {
+                                settings_changed = true;
+                            }
+                            render_active_profile_watch_badge(
+                                ui,
+                                app.settings.env_audit_watch_active_profile,
+                                active_profile_info.as_ref(),
+                            );
+                        });
+                    } else {
+                        ui.text(tr(
+                            "当前无过滤记录全部系统级与用户级环境变量读取",
+                            "Recording all System & User variable reads without filtering",
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
+                });
+            } else {
+                ui.row().w_fill().px(10).py(8).center().gap(8).children(|ui| {
+                    ui.text(tr("监控范围：", "Watch Scope:")).text_sm().muted();
+                    if app.settings.env_audit_filter_enabled {
+                        ui.badge(tr("仅监控匹配 Key", "Filtered Keys")).primary();
+                        if ui
+                            .switch(
+                                &mut app.settings.env_audit_watch_active_profile,
+                                tr("环境方案启用的都监控", "Watch Active Profile Keys"),
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        render_active_profile_watch_badge(
+                            ui,
+                            app.settings.env_audit_watch_active_profile,
+                            active_profile_info.as_ref(),
+                        );
+
+                        if !app.env_audit_rules_expanded {
+                            for r in app
+                                .settings
+                                .env_audit_rules
+                                .iter()
+                                .filter(|r| r.enabled)
+                                .take(3)
+                            {
+                                let chip = format!("{} \"{}\"", r.mode.label(), r.pattern);
+                                ui.badge(chip);
+                            }
+                            if enabled_rule_count > 3 {
+                                ui.text(format!("+{}", enabled_rule_count - 3))
+                                    .text_sm()
+                                    .muted();
+                            }
+                        }
+                    } else {
+                        ui.badge(tr("监控全部 Key", "All Keys")).warning();
+                        ui.text(tr(
+                            "无过滤记录所有系统级与用户级变量读取",
+                            "Recording all System & User variable reads",
+                        ))
+                        .text_sm()
+                        .muted();
+                    }
+
+                    ui.spacer();
+
+                    let tbtn = ui.button(&toggle_lbl).small();
+                    let tbtn = if app.env_audit_rules_expanded {
+                        tbtn.primary()
+                    } else {
+                        tbtn.ghost()
+                    };
+                    if tbtn.clicked() {
+                        app.env_audit_rules_expanded = !app.env_audit_rules_expanded;
+                        app.env_audit_rule_error = None;
+                    }
+                });
+            }
+
+            // 2. Expanded watch rule editor
+            if app.env_audit_rules_expanded {
+                ui.separator();
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .bg(theme.background)
+                    .children(|ui| {
+                        if ui
+                            .switch(
+                                &mut app.settings.env_audit_filter_enabled,
+                                tr(
+                                    "仅监控符合匹配规则的 Key（开启后在采集侧直接过滤 TEMP / SystemRoot 等无关噪音；关闭则记录全部变量读取）",
+                                    "Monitor matching keys only (filters out unrelated OS noise at capture time; turn off to record all keys)",
+                                ),
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+
+                        if !app.settings.env_audit_filter_enabled {
+                            ui.text(tr(
+                                "当前已关闭规则过滤：将无条件记录所有系统级（HKLM）与用户级（HKCU）环境变量的读取行为。",
+                                "Rule filtering is turned off: all System (HKLM) and User (HKCU) environment variable reads will be recorded.",
+                            ))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                        } else {
+                            if ui
+                                .switch(
+                                    &mut app.settings.env_audit_watch_active_profile,
+                                    tr(
+                                        "环境方案启用的都监控（默认开，自动纳入当前生效方案的所有变量 Key）",
+                                        "Watch all keys from the active environment profile (default ON)",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                settings_changed = true;
+                            }
+
+                            // Active profile watched keys preview (names only, never values)
+                            let prof_hint = if !app.settings.env_audit_watch_active_profile {
+                                tr(
+                                    "环境方案联动已关闭：当前仅按下方自定义匹配规则判定。",
+                                    "Active profile watch is disabled: matching uses custom rules below only.",
+                                )
+                                .to_string()
+                            } else if let Some((ref pname, ref pkeys)) = active_profile_info {
+                                if pkeys.is_empty() {
+                                    if is_en() {
+                                        format!("Active profile \"{}\" currently manages 0 keys.", pname)
+                                    } else {
+                                        format!("当前启用方案「{}」暂无接管变量。", pname)
+                                    }
+                                } else if is_en() {
+                                    format!(
+                                        "Active profile \"{}\" auto-monitored keys ({}): {}",
+                                        pname,
+                                        pkeys.len(),
+                                        pkeys.join(", ")
+                                    )
+                                } else {
+                                    format!(
+                                        "当前启用方案「{}」自动纳入监控（{} 项 Key）：{}",
+                                        pname,
+                                        pkeys.len(),
+                                        pkeys.join(", ")
+                                    )
+                                }
+                            } else {
+                                tr(
+                                    "当前未启用任何环境方案；启用任一方案后其接管的所有变量 Key 将自动纳入监控。",
+                                    "No active profile right now; once any profile is applied, all its managed keys are monitored automatically.",
+                                )
+                                .to_string()
+                            };
+                            ui.text(prof_hint).text_sm().muted().w_fill().selectable();
+                        }
+
+                        if app.settings.env_audit_filter_enabled {
+                            ui.separator();
+
+                            ui.row().w_fill().center().gap(8).children(|ui| {
+                                ui.text(tr(
+                                    "自定义 Key 匹配规则（大小写不敏感，命中任一启用规则即记录）",
+                                    "Custom Key Match Rules (case-insensitive; records if any enabled rule matches)",
+                                ))
+                                .text_sm();
+                                ui.spacer();
+                                if ui
+                                    .button(tr(
+                                        "恢复默认规则 (key / aliyun)",
+                                        "Restore Defaults (key / aliyun)",
+                                    ))
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    app.settings.env_audit_rules = default_env_audit_watch_rules();
+                                    app.settings.env_audit_filter_enabled = true;
+                                    app.settings.env_audit_watch_active_profile = true;
+                                    app.env_audit_rule_error = None;
+                                    settings_changed = true;
+                                }
+                            });
+
+                            let scope_opts = [
+                                (EnvRuleScope::Both, EnvRuleScope::Both.label()),
+                                (EnvRuleScope::System, EnvRuleScope::System.label()),
+                                (EnvRuleScope::User, EnvRuleScope::User.label()),
+                            ];
+                            let mode_opts = [
+                                (EnvKeyMatchMode::Contains, EnvKeyMatchMode::Contains.label()),
+                                (
+                                    EnvKeyMatchMode::StartsWith,
+                                    EnvKeyMatchMode::StartsWith.label(),
+                                ),
+                                (EnvKeyMatchMode::EndsWith, EnvKeyMatchMode::EndsWith.label()),
+                                (EnvKeyMatchMode::Exact, EnvKeyMatchMode::Exact.label()),
+                            ];
+
+                            let mut do_add_rule = false;
+                            if compact {
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.row().w_fill().gap(6).children(|ui| {
+                                        ui.select(&mut app.env_audit_new_rule_scope, &scope_opts)
+                                            .small()
+                                            .w_fill();
+                                        ui.select(&mut app.env_audit_new_rule_mode, &mode_opts)
+                                            .small()
+                                            .w_fill();
+                                    });
+                                    ui.row().w_fill().gap(6).center().children(|ui| {
+                                        let inp = ui
+                                            .text_input(&mut app.env_audit_new_rule_pattern)
+                                            .placeholder(tr(
+                                                "输入匹配词，如 AWS_、_TOKEN、SECRET…",
+                                                "Pattern, e.g. AWS_, _TOKEN, SECRET…",
+                                            ))
+                                            .small()
+                                            .w_fill();
+                                        if inp.submitted() {
+                                            do_add_rule = true;
+                                        }
+                                        if ui
+                                            .button(tr("添加规则", "Add Rule"))
+                                            .icon(IconName::Plus)
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            do_add_rule = true;
+                                        }
+                                    });
+                                });
+                            } else {
+                                ui.row().w_fill().center().gap(6).children(|ui| {
+                                    ui.select(&mut app.env_audit_new_rule_scope, &scope_opts)
+                                        .small()
+                                        .w(150);
+                                    ui.select(&mut app.env_audit_new_rule_mode, &mode_opts)
+                                        .small()
+                                        .w(120);
+                                    let inp = ui
+                                        .text_input(&mut app.env_audit_new_rule_pattern)
+                                        .placeholder(tr(
+                                            "输入匹配词，例如：AWS_、_TOKEN、SECRET…",
+                                            "Enter key pattern, e.g. AWS_, _TOKEN, SECRET…",
+                                        ))
+                                        .small()
+                                        .w_fill();
+                                    if inp.submitted() {
+                                        do_add_rule = true;
+                                    }
+                                    if ui
+                                        .button(tr("添加规则", "Add Rule"))
+                                        .icon(IconName::Plus)
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        do_add_rule = true;
+                                    }
+                                });
+                            }
+
+                            if do_add_rule {
+                                let pat = app.env_audit_new_rule_pattern.trim().to_string();
+                                if pat.is_empty() {
+                                    app.env_audit_rule_error = Some(
+                                        tr(
+                                            "请输入要匹配的变量名关键词或前/后缀",
+                                            "Please enter a key pattern to match",
+                                        )
+                                        .to_string(),
+                                    );
+                                } else {
+                                    let scope = app.env_audit_new_rule_scope;
+                                    let mode = app.env_audit_new_rule_mode;
+                                    if let Some(existing) =
+                                        app.settings.env_audit_rules.iter_mut().find(|r| {
+                                            r.scope == scope
+                                                && r.mode == mode
+                                                && r.pattern.trim().to_lowercase()
+                                                    == pat.to_lowercase()
+                                        })
+                                    {
+                                        if !existing.enabled {
+                                            existing.enabled = true;
+                                            app.env_audit_new_rule_pattern.clear();
+                                            app.env_audit_rule_error = None;
+                                            settings_changed = true;
+                                        } else {
+                                            app.env_audit_rule_error = Some(
+                                                tr(
+                                                    "已存在相同的监控匹配规则",
+                                                    "An identical watch rule already exists",
+                                                )
+                                                .to_string(),
+                                            );
+                                        }
+                                    } else {
+                                        app.settings.env_audit_rules.push(EnvAuditWatchRule::new(
+                                            uuid::Uuid::new_v4().to_string(),
+                                            scope,
+                                            mode,
+                                            pat,
+                                        ));
+                                        app.env_audit_new_rule_pattern.clear();
+                                        app.env_audit_rule_error = None;
+                                        settings_changed = true;
+                                    }
+                                }
+                            }
+
+                            if let Some(ref err) = app.env_audit_rule_error {
+                                ui.text(err).text_sm().text_color(theme.danger);
+                            }
+
+                            // Existing rules table/list
+                            let mut delete_rule_id: Option<String> = None;
+                            if app.settings.env_audit_rules.is_empty() {
+                                ui.row()
+                                    .w_fill()
+                                    .p(8)
+                                    .rounded(6)
+                                    .border(1, theme.border)
+                                    .bg(theme.surface)
+                                    .children(|ui| {
+                                        ui.text(tr(
+                                            "暂无自定义匹配规则（当前仅按「环境方案启用的都监控」开关判定）",
+                                            "No custom watch rules configured (matching active profile keys only)",
+                                        ))
+                                        .text_sm()
+                                        .muted();
+                                    });
+                            } else {
+                                ui.column()
+                                    .w_fill()
+                                    .rounded(6)
+                                    .border(1, theme.border)
+                                    .bg(theme.surface)
+                                    .children(|ui| {
+                                        for rule in &mut app.settings.env_audit_rules {
+                                            let rid = rule.id.clone();
+                                            ui.key(&rid, |ui| {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .px(10)
+                                                    .py(6)
+                                                    .gap(8)
+                                                    .center()
+                                                    .border(1, theme.border)
+                                                    .children(|ui| {
+                                                        if ui
+                                                            .checkbox(&mut rule.enabled, "")
+                                                            .changed()
+                                                        {
+                                                            settings_changed = true;
+                                                        }
+                                                        if rule.scope == EnvRuleScope::System {
+                                                            ui.badge(rule.scope.short_label())
+                                                                .primary();
+                                                        } else {
+                                                            ui.badge(rule.scope.short_label());
+                                                        }
+                                                        ui.badge(rule.mode.label());
+                                                        if rule.enabled {
+                                                            ui.text(&rule.pattern)
+                                                                .mono()
+                                                                .selectable();
+                                                        } else {
+                                                            ui.text(&rule.pattern)
+                                                                .mono()
+                                                                .muted()
+                                                                .selectable();
+                                                        }
+                                                        ui.spacer();
+                                                        if ui
+                                                            .button(tr("删除", "Delete"))
+                                                            .small()
+                                                            .danger()
+                                                            .ghost()
+                                                            .clicked()
+                                                        {
+                                                            delete_rule_id = Some(rid.clone());
+                                                        }
+                                                    });
+                                            });
+                                        }
+                                    });
+                            }
+
+                            if let Some(del_id) = delete_rule_id {
+                                app.settings.env_audit_rules.retain(|r| r.id != del_id);
+                                app.env_audit_rule_error = None;
+                                settings_changed = true;
+                            }
+                        }
+                    });
+            }
+        });
+
+    if settings_changed {
+        app.worker.send(WorkerCommand::SaveSettings {
+            settings: app.settings.clone(),
+        });
+    }
+}
+
+fn render_active_profile_watch_badge(
+    ui: &mut Ui<'_>,
+    watch_enabled: bool,
+    active_info: Option<&(String, Vec<String>)>,
+) {
+    if !watch_enabled {
+        ui.badge(tr("未联动", "Off"));
+    } else if let Some((pname, keys)) = active_info {
+        let lbl = if is_en() {
+            format!("{} ({})", pname, keys.len())
+        } else {
+            format!("{} ({} 项)", pname, keys.len())
+        };
+        ui.badge(lbl).success();
+    } else {
+        ui.badge(tr("未启用方案", "No Active Profile"));
     }
 }
 
@@ -3265,6 +3797,7 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
     let mut changed = false;
     let mut lang_changed = false;
     let mut do_relaunch_admin = false;
+    let mut jump_to_audit_rules = false;
     let mut sec_action: Option<SettingsSecurityAction> = None;
     let is_elevated = crate::platform::windows::is_process_elevated();
     let w = dialog_width(ui, 470.0);
@@ -3467,6 +4000,60 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                                     .changed()
                                 {
                                     changed = true;
+                                }
+                                if ui
+                                    .switch(
+                                        &mut app.settings.env_audit_filter_enabled,
+                                        tr(
+                                            "仅监控符合匹配规则的 Key（推荐，过滤常规系统噪音）",
+                                            "Monitor matching keys only (recommended; filters OS noise)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if app.settings.env_audit_filter_enabled {
+                                    if ui
+                                        .switch(
+                                            &mut app.settings.env_audit_watch_active_profile,
+                                            tr(
+                                                "环境方案启用的都监控（自动纳入当前生效方案的所有变量 Key）",
+                                                "Monitor all keys from the active environment profile",
+                                            ),
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    let active_rules_n = app
+                                        .settings
+                                        .env_audit_rules
+                                        .iter()
+                                        .filter(|r| r.enabled)
+                                        .count();
+                                    ui.row().w_fill().center().gap(8).children(|ui| {
+                                        let rule_summary = if is_en() {
+                                            format!(
+                                                "Enabled custom key match rules: {}",
+                                                active_rules_n
+                                            )
+                                        } else {
+                                            format!(
+                                                "当前已启用自定义 Key 匹配规则：{} 条",
+                                                active_rules_n
+                                            )
+                                        };
+                                        ui.text(rule_summary).text_sm().muted().w_fill();
+                                        if ui
+                                            .button(tr("配置匹配规则…", "Edit Watch Rules…"))
+                                            .small()
+                                            .clicked()
+                                        {
+                                            jump_to_audit_rules = true;
+                                            ui.close_dialog("settings_dialog");
+                                        }
+                                    });
                                 }
                                 ui.row().w_fill().center().gap(8).children(|ui| {
                                     ui.text(tr(
@@ -3837,6 +4424,16 @@ pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         app.worker.send(WorkerCommand::SaveSettings {
             settings: app.settings.clone(),
         });
+    }
+    if jump_to_audit_rules {
+        app.confirm_switch_dpapi = false;
+        app.view = WorkspaceView::EnvAudit;
+        app.env_audit_rules_expanded = true;
+        app.env_audit_rule_error = None;
+        app.worker.send(WorkerCommand::LoadEnvAuditLogs {
+            force_offline_sync: false,
+        });
+        ui.request_repaint();
     }
     if do_relaunch_admin {
         app.trigger_relaunch_as_admin(ui);

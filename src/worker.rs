@@ -468,7 +468,8 @@ fn read_usb_secret_from_volume_or_scan(
 fn run_post_unlock_initialization(
     storage: &Storage,
     env: &dyn EnvStore,
-    sec_ctx: &WorkerSecurityCtx,
+    sec_ctx: &mut WorkerSecurityCtx,
+    force_reconfigure_audit: bool,
 ) -> (Option<String>, Option<String>) {
     storage.clear_read_only_error();
     let cfg = load_key_guard_config_for_key(&sec_ctx.key_path).unwrap_or_default();
@@ -513,6 +514,30 @@ fn run_post_unlock_initialization(
             }
         }
     }
+
+    // Backfill & sync plaintext audit watch rules + currently applied profile key names (no values)
+    // BEFORE starting/reconciling the live ETW / SACL monitor.
+    if let Ok(cur_settings) = storage.load_settings() {
+        let prev_meta = storage.load_env_audit_meta().unwrap_or_default();
+        let cur_applied = storage.load_applied_state().ok().flatten();
+        let _ = storage.sync_env_audit_meta_from_unlocked(&cur_settings, cur_applied.as_ref());
+        let engine_mode_changed = prev_meta.enabled != cur_settings.env_audit_enabled
+            || prev_meta.sacl_offline != cur_settings.env_audit_sacl_offline;
+        if force_reconfigure_audit || engine_mode_changed {
+            let waker_opt = sec_ctx.current_waker();
+            sec_ctx
+                .audit_monitor
+                .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
+        } else {
+            sec_ctx.audit_monitor.refresh_watch_filter(storage);
+        }
+    } else if force_reconfigure_audit {
+        let waker_opt = sec_ctx.current_waker();
+        sec_ctx
+            .audit_monitor
+            .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
+    }
+
     (notice, bwarn)
 }
 
@@ -732,12 +757,11 @@ fn handle_command(
 
     match cmd {
         WorkerCommand::Initialize => {
-            let waker_opt = sec_ctx.current_waker();
-            sec_ctx
-                .audit_monitor
-                .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
-
             if sec_ctx.lockable_crypto.is_locked() {
+                let waker_opt = sec_ctx.current_waker();
+                sec_ctx
+                    .audit_monitor
+                    .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
                 let cfg = load_key_guard_config_for_key(&sec_ctx.key_path).unwrap_or_default();
                 if let Some(lang) = cfg.ui_prefs.language {
                     set_language(lang);
@@ -752,7 +776,7 @@ fn handle_command(
                 return;
             }
 
-            let (notice, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx);
+            let (notice, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx, true);
             let snapshot = build_snapshot(storage, env, sec_ctx);
             send(build_audit_loaded_event(storage, sec_ctx));
             send(WorkerEvent::StateUpdated {
@@ -1032,6 +1056,7 @@ fn handle_command(
                             storage,
                         ) {
                             Ok(outcome) => {
+                                sec_ctx.audit_monitor.refresh_watch_filter(storage);
                                 let snapshot = build_snapshot(storage, env, sec_ctx);
                                 let notice = outcome.error_message.unwrap_or_else(|| {
                                     if is_en() {
@@ -1118,6 +1143,7 @@ fn handle_command(
                             storage,
                         ) {
                             Ok(outcome) => {
+                                sec_ctx.audit_monitor.refresh_watch_filter(storage);
                                 let snapshot = build_snapshot(storage, env, sec_ctx);
                                 let notice = outcome.error_message.unwrap_or_else(|| {
                                     if is_en() {
@@ -1165,6 +1191,7 @@ fn handle_command(
             summary,
         } => match execute_plan(&plan, kind, summary.clone(), env, storage) {
             Ok(outcome) => {
+                sec_ctx.audit_monitor.refresh_watch_filter(storage);
                 let snapshot = build_snapshot(storage, env, sec_ctx);
                 let notice = outcome.error_message.unwrap_or_else(|| {
                     if let Some(ref a) = outcome.applied {
@@ -1207,6 +1234,7 @@ fn handle_command(
             };
             match resolve_conflicts_deactivate_keep_external(&current, env, storage) {
                 Ok(outcome) => {
+                    sec_ctx.audit_monitor.refresh_watch_filter(storage);
                     let snapshot = build_snapshot(storage, env, sec_ctx);
                     let notice = outcome.error_message.unwrap_or_else(|| {
                         tr(
@@ -1546,6 +1574,7 @@ fn handle_command(
                 &backup_payload,
                 &entry,
             );
+            sec_ctx.audit_monitor.refresh_watch_filter(storage);
 
             let snapshot = build_snapshot(storage, env, sec_ctx);
             let views = {
@@ -1647,6 +1676,7 @@ fn handle_command(
                 });
                 return;
             }
+            let prev_audit_meta = storage.load_env_audit_meta().unwrap_or_default();
             if let Err(e) = storage.save_settings(&settings) {
                 send(WorkerEvent::Error {
                     message: e.to_string(),
@@ -1657,10 +1687,16 @@ fn handle_command(
                     &sec_ctx.key_path,
                     BootstrapUiPrefs::from_app_settings(&settings),
                 );
-                let waker_opt = sec_ctx.current_waker();
-                sec_ctx
-                    .audit_monitor
-                    .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
+                let engine_mode_changed = prev_audit_meta.enabled != settings.env_audit_enabled
+                    || prev_audit_meta.sacl_offline != settings.env_audit_sacl_offline;
+                if engine_mode_changed {
+                    let waker_opt = sec_ctx.current_waker();
+                    sec_ctx
+                        .audit_monitor
+                        .reconfigure(sec_ctx.storage_arc.clone(), waker_opt);
+                } else {
+                    sec_ctx.audit_monitor.refresh_watch_filter(storage);
+                }
                 send(build_audit_loaded_event(storage, sec_ctx));
                 let snapshot = build_snapshot(storage, env, sec_ctx);
                 send(WorkerEvent::StateUpdated {
@@ -1839,6 +1875,7 @@ fn handle_command(
                 &backup_payload,
                 &entry,
             );
+            sec_ctx.audit_monitor.refresh_watch_filter(storage);
 
             let snapshot = build_snapshot(storage, env, sec_ctx);
             let notice = if is_en() {
@@ -1973,6 +2010,7 @@ fn handle_command(
                 &backup_payload,
                 &entry,
             );
+            sec_ctx.audit_monitor.refresh_watch_filter(storage);
 
             let snapshot = build_snapshot(storage, env, sec_ctx);
             let notice = if is_en() {
@@ -2074,7 +2112,7 @@ fn handle_command(
                                 sec_ctx.lockable_crypto.unlock(Arc::new(pqc));
                                 sec_ctx.rebind_usb_grace = false;
                                 let (rec_notice, bwarn) =
-                                    run_post_unlock_initialization(storage, env, sec_ctx);
+                                    run_post_unlock_initialization(storage, env, sec_ctx, false);
                                 let base_msg = tr(
                                     "检测到 U 盘硬件钥匙，已自动解锁",
                                     "USB hardware key detected; unlocked automatically",
@@ -2145,7 +2183,7 @@ fn handle_command(
                     sec_ctx.lockable_crypto.unlock(Arc::new(pqc));
                     sec_ctx.rebind_usb_grace = false;
                     let (rec_notice, bwarn) =
-                        run_post_unlock_initialization(storage, env, sec_ctx);
+                        run_post_unlock_initialization(storage, env, sec_ctx, false);
                     let notice = rec_notice.unwrap_or_else(|| {
                         tr("主密码验证成功，已解锁", "Master password verified; unlocked")
                             .to_string()
@@ -2246,7 +2284,8 @@ fn handle_command(
                         clear_volatile_session_keys();
                         sec_ctx.rebind_usb_grace = false;
                         sec_ctx.lockable_crypto.unlock(Arc::new(dpapi_pqc));
-                        let (_, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx);
+                        let (_, bwarn) =
+                            run_post_unlock_initialization(storage, env, sec_ctx, false);
                         send(WorkerEvent::RecoveryUnlockSucceeded {
                             open_usb_rebind_wizard: false,
                         });
@@ -2272,7 +2311,7 @@ fn handle_command(
             } else {
                 sec_ctx.rebind_usb_grace = true;
                 sec_ctx.lockable_crypto.unlock(Arc::new(pqc));
-                let (_, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx);
+                let (_, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx, false);
                 send(WorkerEvent::RecoveryUnlockSucceeded {
                     open_usb_rebind_wizard: true,
                 });
@@ -3010,7 +3049,7 @@ fn handle_command(
                 }
             }
 
-            let (_, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx);
+            let (_, bwarn) = run_post_unlock_initialization(storage, env, sec_ctx, false);
 
             if delete_usb_bundle_after {
                 if let Some((ref vol_guid, ref kid)) = from_usb {

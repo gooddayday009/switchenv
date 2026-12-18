@@ -1,7 +1,7 @@
 use crate::i18n::{is_en, tr, Language};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Target scope for direct environment variable editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -365,6 +365,147 @@ fn default_audit_max_entries() -> usize {
     5000
 }
 
+/// Registry scope matched by a custom environment audit watch rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EnvRuleScope {
+    #[default]
+    Both,
+    System,
+    User,
+}
+
+impl EnvRuleScope {
+    pub fn matches_scope(self, scope: EnvScope) -> bool {
+        match self {
+            EnvRuleScope::Both => true,
+            EnvRuleScope::System => scope == EnvScope::System,
+            EnvRuleScope::User => scope == EnvScope::User,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvRuleScope::Both => tr("系统和用户级", "System & User"),
+            EnvRuleScope::System => tr("仅系统级 (HKLM)", "System Only (HKLM)"),
+            EnvRuleScope::User => tr("仅用户级 (HKCU)", "User Only (HKCU)"),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            EnvRuleScope::Both => tr("系统+用户", "Sys+User"),
+            EnvRuleScope::System => tr("仅系统级", "System"),
+            EnvRuleScope::User => tr("仅用户级", "User"),
+        }
+    }
+}
+
+/// Case-insensitive string matching operator for environment variable key watch rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EnvKeyMatchMode {
+    #[default]
+    Contains,
+    StartsWith,
+    EndsWith,
+    Exact,
+}
+
+impl EnvKeyMatchMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvKeyMatchMode::Contains => tr("包含", "Contains"),
+            EnvKeyMatchMode::StartsWith => tr("开头为", "Starts With"),
+            EnvKeyMatchMode::EndsWith => tr("结尾为", "Ends With"),
+            EnvKeyMatchMode::Exact => tr("精确等于", "Exact Match"),
+        }
+    }
+
+    pub fn matches(self, key: &str, pattern: &str) -> bool {
+        let k = key.trim();
+        let p = pattern.trim();
+        if k.is_empty() || p.is_empty() {
+            return false;
+        }
+        // Zero-allocation ASCII fast path for hot kernel ETW trace events
+        if k.is_ascii() && p.is_ascii() {
+            let kb = k.as_bytes();
+            let pb = p.as_bytes();
+            return match self {
+                EnvKeyMatchMode::Exact => k.eq_ignore_ascii_case(p),
+                EnvKeyMatchMode::StartsWith => {
+                    kb.len() >= pb.len() && kb[..pb.len()].eq_ignore_ascii_case(pb)
+                }
+                EnvKeyMatchMode::EndsWith => {
+                    kb.len() >= pb.len() && kb[kb.len() - pb.len()..].eq_ignore_ascii_case(pb)
+                }
+                EnvKeyMatchMode::Contains => {
+                    pb.len() <= kb.len() && kb.windows(pb.len()).any(|w| w.eq_ignore_ascii_case(pb))
+                }
+            };
+        }
+        let kl = k.to_lowercase();
+        let pl = p.to_lowercase();
+        match self {
+            EnvKeyMatchMode::Contains => kl.contains(&pl),
+            EnvKeyMatchMode::StartsWith => kl.starts_with(&pl),
+            EnvKeyMatchMode::EndsWith => kl.ends_with(&pl),
+            EnvKeyMatchMode::Exact => kl == pl,
+        }
+    }
+}
+
+/// User-configurable key watch rule for Env Read Audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvAuditWatchRule {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scope: EnvRuleScope,
+    #[serde(default)]
+    pub mode: EnvKeyMatchMode,
+    pub pattern: String,
+}
+
+impl EnvAuditWatchRule {
+    pub fn new(
+        id: impl Into<String>,
+        scope: EnvRuleScope,
+        mode: EnvKeyMatchMode,
+        pattern: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            enabled: true,
+            scope,
+            mode,
+            pattern: pattern.into(),
+        }
+    }
+
+    pub fn matches(&self, scope: EnvScope, key: &str) -> bool {
+        self.enabled && self.scope.matches_scope(scope) && self.mode.matches(key, &self.pattern)
+    }
+}
+
+/// Default built-in key watch rules: monitor System & User keys containing `key` or `aliyun`.
+pub fn default_env_audit_watch_rules() -> Vec<EnvAuditWatchRule> {
+    vec![
+        EnvAuditWatchRule::new(
+            "builtin-contains-key",
+            EnvRuleScope::Both,
+            EnvKeyMatchMode::Contains,
+            "key",
+        ),
+        EnvAuditWatchRule::new(
+            "builtin-contains-aliyun",
+            EnvRuleScope::Both,
+            EnvKeyMatchMode::Contains,
+            "aliyun",
+        ),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub appearance: AppearanceSetting,
@@ -385,6 +526,12 @@ pub struct AppSettings {
     pub env_audit_fold_self_check: bool,
     #[serde(default = "default_audit_max_entries")]
     pub env_audit_max_entries: usize,
+    #[serde(default = "default_true")]
+    pub env_audit_filter_enabled: bool,
+    #[serde(default = "default_true")]
+    pub env_audit_watch_active_profile: bool,
+    #[serde(default = "default_env_audit_watch_rules")]
+    pub env_audit_rules: Vec<EnvAuditWatchRule>,
 }
 
 impl Default for AppSettings {
@@ -400,6 +547,9 @@ impl Default for AppSettings {
             env_audit_sacl_offline: true,
             env_audit_fold_self_check: true,
             env_audit_max_entries: default_audit_max_entries(),
+            env_audit_filter_enabled: true,
+            env_audit_watch_active_profile: true,
+            env_audit_rules: default_env_audit_watch_rules(),
         }
     }
 }
@@ -512,6 +662,10 @@ pub struct EnvAuditPersistedMeta {
     pub sacl_offline: bool,
     pub fold_self_check: bool,
     pub max_entries: usize,
+    pub filter_enabled: bool,
+    pub watch_active_profile: bool,
+    pub watch_rules: Vec<EnvAuditWatchRule>,
+    pub active_profile_keys: Vec<String>,
     pub last_security_record_id: u64,
     pub sacl_configured_by_app: bool,
     pub prev_audit_registry_flags: Option<u32>,
@@ -526,12 +680,127 @@ impl Default for EnvAuditPersistedMeta {
             sacl_offline: true,
             fold_self_check: true,
             max_entries: default_audit_max_entries(),
+            filter_enabled: true,
+            watch_active_profile: true,
+            watch_rules: default_env_audit_watch_rules(),
+            active_profile_keys: Vec::new(),
             last_security_record_id: 0,
             sacl_configured_by_app: false,
             prev_audit_registry_flags: None,
             prev_user_sacl_sddl: None,
             prev_system_sacl_sddl: None,
         }
+    }
+}
+
+/// Ready-to-evaluate key watch filter shared across Live ETW, Offline SACL 4663, and In-App/CLI `AuditedEnvStore`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvWatchFilter {
+    pub filter_enabled: bool,
+    pub watch_active_profile: bool,
+    pub rules: Vec<EnvAuditWatchRule>,
+    pub active_profile_keys_folded: BTreeSet<String>,
+}
+
+impl Default for EnvWatchFilter {
+    fn default() -> Self {
+        Self::from_meta(&EnvAuditPersistedMeta::default())
+    }
+}
+
+impl EnvWatchFilter {
+    pub fn from_meta(meta: &EnvAuditPersistedMeta) -> Self {
+        let active_profile_keys_folded = meta
+            .active_profile_keys
+            .iter()
+            .map(|k| fold_env_key_for_set(k))
+            .filter(|k| !k.is_empty())
+            .collect();
+        Self {
+            filter_enabled: meta.filter_enabled,
+            watch_active_profile: meta.watch_active_profile,
+            rules: meta.watch_rules.clone(),
+            active_profile_keys_folded,
+        }
+    }
+
+    /// Check whether a single environment variable key read in `scope` should be recorded.
+    pub fn matches_key(&self, scope: EnvScope, key: &str) -> bool {
+        if !self.filter_enabled {
+            return true;
+        }
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed == "(Default)" {
+            return false;
+        }
+        if self.rules.iter().any(|r| r.matches(scope, trimmed)) {
+            return true;
+        }
+        if self.watch_active_profile && !self.active_profile_keys_folded.is_empty() {
+            if self
+                .active_profile_keys_folded
+                .contains(&fold_env_key_for_set(trimmed))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluate a full-key enumeration / block read against the existing variable names in `scope`.
+    /// - Returns `None` when `filter_enabled == true` and 0 existing keys in `scope` match (drop noise).
+    /// - Returns `Some(vec![])` when `filter_enabled == false` (record wildcard `*` unconditionally).
+    /// - Returns `Some(matched_keys)` when `filter_enabled == true` and >= 1 existing keys match.
+    pub fn match_enumerated_keys<'a, I>(&self, scope: EnvScope, existing_keys: I) -> Option<Vec<String>>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        if !self.filter_enabled {
+            return Some(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        let mut matched = Vec::new();
+        for k in existing_keys {
+            let trimmed = k.trim();
+            if self.matches_key(scope, trimmed) && seen.insert(fold_env_key_for_set(trimmed)) {
+                matched.push(trimmed.to_string());
+            }
+        }
+        matched.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        if matched.is_empty() {
+            None
+        } else {
+            Some(matched)
+        }
+    }
+
+    /// Format target key label for an `Enumerate` / `EnvBlock` / `RegistryAudit` entry.
+    pub fn format_wildcard_target(
+        &self,
+        matched_keys: &[String],
+        wildcard_label: &str,
+        fallback_count: u32,
+    ) -> (String, u32) {
+        if !self.filter_enabled || matched_keys.is_empty() {
+            return (wildcard_label.to_string(), fallback_count.max(1));
+        }
+        let total = matched_keys.len();
+        let preview: Vec<&str> = matched_keys.iter().take(4).map(|s| s.as_str()).collect();
+        let list_str = if total <= 4 {
+            preview.join(", ")
+        } else {
+            format!("{} (+{})", preview.join(", "), total - 4)
+        };
+        (format!("{} [{}]", wildcard_label, list_str), total as u32)
+    }
+}
+
+fn fold_env_key_for_set(key: &str) -> String {
+    let t = key.trim();
+    if t.is_ascii() {
+        t.to_ascii_uppercase()
+    } else {
+        t.to_uppercase()
     }
 }
 
@@ -611,4 +880,111 @@ pub struct DiffItem {
     pub after: BaselineValue,
     pub system_value: Option<String>,
     pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_watch_filter_matches_key_aliyun_and_active_profile() {
+        let mut meta = EnvAuditPersistedMeta::default();
+        meta.active_profile_keys = vec!["API_BASE_URL".to_string(), "REDIS_HOST".to_string()];
+        let filter = EnvWatchFilter::from_meta(&meta);
+
+        // Built-in default rules: contains "key" and contains "aliyun" on Both scopes
+        assert!(filter.matches_key(EnvScope::System, "OPENAI_API_KEY"));
+        assert!(filter.matches_key(EnvScope::User, "ssh_private_key_path"));
+        assert!(filter.matches_key(EnvScope::System, "ALIYUN_REGION"));
+        assert!(filter.matches_key(EnvScope::User, "aliyun_oss_bucket"));
+
+        // Active profile keys (watch_active_profile defaults to true)
+        assert!(filter.matches_key(EnvScope::User, "API_BASE_URL"));
+        assert!(filter.matches_key(EnvScope::System, "api_base_url"));
+        assert!(filter.matches_key(EnvScope::User, "REDIS_HOST"));
+
+        // Unmatched OS noise keys must be rejected
+        assert!(!filter.matches_key(EnvScope::System, "TEMP"));
+        assert!(!filter.matches_key(EnvScope::System, "PROCESSOR_ARCHITECTURE"));
+        assert!(!filter.matches_key(EnvScope::User, "(Default)"));
+
+        // Turning off watch_active_profile stops matching non-rule profile keys
+        meta.watch_active_profile = false;
+        let filter_no_prof = EnvWatchFilter::from_meta(&meta);
+        assert!(!filter_no_prof.matches_key(EnvScope::User, "API_BASE_URL"));
+        assert!(filter_no_prof.matches_key(EnvScope::User, "OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn custom_match_modes_and_scopes_work_case_insensitively() {
+        let mut meta = EnvAuditPersistedMeta::default();
+        meta.watch_active_profile = false;
+        meta.watch_rules = vec![
+            EnvAuditWatchRule::new(
+                "r1",
+                EnvRuleScope::User,
+                EnvKeyMatchMode::StartsWith,
+                "AWS_",
+            ),
+            EnvAuditWatchRule::new(
+                "r2",
+                EnvRuleScope::System,
+                EnvKeyMatchMode::EndsWith,
+                "_TOKEN",
+            ),
+            EnvAuditWatchRule::new(
+                "r3",
+                EnvRuleScope::Both,
+                EnvKeyMatchMode::Exact,
+                "DATABASE_URL",
+            ),
+        ];
+        let filter = EnvWatchFilter::from_meta(&meta);
+
+        assert!(filter.matches_key(EnvScope::User, "aws_secret"));
+        assert!(!filter.matches_key(EnvScope::System, "aws_secret"));
+
+        assert!(filter.matches_key(EnvScope::System, "github_token"));
+        assert!(!filter.matches_key(EnvScope::User, "github_token"));
+
+        assert!(filter.matches_key(EnvScope::User, "database_url"));
+        assert!(filter.matches_key(EnvScope::System, "DATABASE_URL"));
+        assert!(!filter.matches_key(EnvScope::User, "MY_DATABASE_URL"));
+    }
+
+    #[test]
+    fn enumeration_matching_drops_scopes_without_watched_keys() {
+        let meta = EnvAuditPersistedMeta::default();
+        let filter = EnvWatchFilter::from_meta(&meta);
+
+        // Standard HKLM keys with no watched variables -> None (filtered out)
+        assert_eq!(
+            filter.match_enumerated_keys(EnvScope::System, ["OS", "Path", "TEMP", "windir"]),
+            None
+        );
+
+        // HKCU keys containing watched variables -> Some(matched)
+        let matched = filter
+            .match_enumerated_keys(
+                EnvScope::User,
+                ["TEMP", "ALIYUN_AK", "Path", "OpenAI_Api_Key"],
+            )
+            .expect("should match watched keys");
+        assert_eq!(matched, vec!["ALIYUN_AK", "OpenAI_Api_Key"]);
+        let (label, cnt) = filter.format_wildcard_target(&matched, "*", 10);
+        assert_eq!(label, "* [ALIYUN_AK, OpenAI_Api_Key]");
+        assert_eq!(cnt, 2);
+    }
+
+    #[test]
+    fn legacy_settings_json_deserializes_with_default_watch_rules() {
+        let legacy_json = r#"{"appearance":"Auto","close_behavior":"Tray"}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.env_audit_enabled);
+        assert!(parsed.env_audit_filter_enabled);
+        assert!(parsed.env_audit_watch_active_profile);
+        assert_eq!(parsed.env_audit_rules.len(), 2);
+        assert_eq!(parsed.env_audit_rules[0].pattern, "key");
+        assert_eq!(parsed.env_audit_rules[1].pattern, "aliyun");
+    }
 }

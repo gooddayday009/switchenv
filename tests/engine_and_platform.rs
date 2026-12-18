@@ -648,9 +648,10 @@ fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads()
     let mut monitor = EnvAuditMonitor::new();
     monitor.reconfigure(storage.clone(), None);
 
-    // Wait up to 2 seconds for the live ETW consumer thread to report `etw_running == true`
+    // Wait up to 8 seconds for the live ETW consumer thread to report `etw_running == true`
+    // (generous margin for parallel debug-mode Argon2id KDF tests saturating CPU cores)
     let wait_start = Instant::now();
-    while !monitor.status_snapshot().etw_running && wait_start.elapsed() < Duration::from_secs(2) {
+    while !monitor.status_snapshot().etw_running && wait_start.elapsed() < Duration::from_secs(8) {
         std::thread::sleep(Duration::from_millis(40));
     }
     assert!(
@@ -659,8 +660,14 @@ fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads()
         monitor.status_snapshot().etw_error
     );
 
-    // Spawn real external `reg.exe` child processes querying User Env and System Env!
+    // Spawn real external `reg.exe` child processes querying User Env and System Env:
+    // - `SWITCHENV_ETW_EXTERNAL_PROBE_KEY` matches default `Contains("key")` rule -> captured!
+    // - `ALIYUN_ETW_SYSTEM_PROBE` matches default `Contains("aliyun")` rule -> captured!
+    // - `SWITCHENV_ETW_NOISE_IGNORED` matches neither rules nor active profile -> filtered out!
     let user_probe_key = "SWITCHENV_ETW_EXTERNAL_PROBE_KEY";
+    let sys_probe_key = "ALIYUN_ETW_SYSTEM_PROBE";
+    let sys_noise_key = "SWITCHENV_ETW_NOISE_IGNORED";
+
     let _ = Command::new("reg.exe")
         .args(["query", r"HKCU\Environment", "/v", user_probe_key])
         .output();
@@ -670,7 +677,16 @@ fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads()
             "query",
             r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
             "/v",
-            "Path",
+            sys_noise_key,
+        ])
+        .output();
+
+    let _ = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "/v",
+            sys_probe_key,
         ])
         .output();
 
@@ -692,13 +708,18 @@ fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads()
                 && e.channel == EnvAccessCaptureChannel::KernelEtw
                 && e.scope == EnvScope::System
                 && e.process_name.eq_ignore_ascii_case("reg.exe")
-                && e.target_key.eq_ignore_ascii_case("Path")
+                && e.target_key.eq_ignore_ascii_case(sys_probe_key)
         });
         if captured_user && captured_sys {
             break;
         }
         std::thread::sleep(Duration::from_millis(120));
     }
+
+    let final_logs = storage.list_env_access_logs(200, true).unwrap();
+    let leaked_noise = final_logs
+        .iter()
+        .any(|e| e.target_key.eq_ignore_ascii_case(sys_noise_key));
 
     monitor.stop();
 
@@ -715,7 +736,13 @@ fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads()
     );
     assert!(
         captured_sys,
-        "Expected live Kernel ETW to capture external reg.exe querying System Env key Path"
+        "Expected live Kernel ETW to capture external reg.exe querying System Env key {}",
+        sys_probe_key
+    );
+    assert!(
+        !leaked_noise,
+        "Unmatched System Env key {} should have been filtered out by watch rules",
+        sys_noise_key
     );
 }
 

@@ -3,9 +3,10 @@ pub mod pqc;
 
 use crate::core::engine::{EngineError, StateStore};
 use crate::core::model::{
-    AppSettings, AppliedState, BackupKind, BackupPayload, ConfirmationRecord,
-    EnvAccessCaptureChannel, EnvAccessKind, EnvAccessLogEntry, EnvAccessOrigin,
-    EnvAuditPersistedMeta, EnvScope, HistoryActionKind, HistoryEntry, PendingRecovery, Profile,
+    default_env_audit_watch_rules, AppSettings, AppliedState, BackupKind, BackupPayload,
+    ConfirmationRecord, EnvAccessCaptureChannel, EnvAccessKind, EnvAccessLogEntry, EnvAccessOrigin,
+    EnvAuditPersistedMeta, EnvAuditWatchRule, EnvScope, EnvWatchFilter, HistoryActionKind,
+    HistoryEntry, PendingRecovery, Profile,
 };
 use crate::i18n::{is_en, tr};
 use chrono::{DateTime, Utc};
@@ -146,6 +147,10 @@ impl Storage {
                  sacl_offline INTEGER NOT NULL DEFAULT 1,
                  fold_self_check INTEGER NOT NULL DEFAULT 1,
                  max_entries INTEGER NOT NULL DEFAULT 5000,
+                 filter_enabled INTEGER NOT NULL DEFAULT 1,
+                 watch_active_profile INTEGER NOT NULL DEFAULT 1,
+                 watch_rules_json TEXT,
+                 active_profile_keys_json TEXT NOT NULL DEFAULT '[]',
                  last_security_record_id INTEGER NOT NULL DEFAULT 0,
                  sacl_configured_by_app INTEGER NOT NULL DEFAULT 0,
                  prev_audit_registry_flags INTEGER,
@@ -157,6 +162,8 @@ impl Storage {
         )
         .map_err(|e| EngineError::Storage(format!("初始化数据库表结构失败：{}", e)))?;
 
+        Self::migrate_env_audit_meta_columns(&conn)?;
+
         // Migrate legacy plaintext `settings(singleton, json)` table to encrypted `payload_enc`
         // if `crypto` is currently unlocked; if locked, defer safely without dropping the table.
         Self::migrate_legacy_settings_if_unlocked(&conn, crypto.as_ref(), true)?;
@@ -166,6 +173,47 @@ impl Storage {
             crypto,
             read_only_error: Mutex::new(None),
         })
+    }
+
+    fn migrate_env_audit_meta_columns(conn: &Connection) -> Result<(), EngineError> {
+        let cols: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(env_audit_meta)")
+                .map_err(|e| EngineError::Storage(format!("检查 env_audit_meta 表结构失败：{}", e)))?;
+            let list: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| EngineError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            list
+        };
+
+        let alter_stmts = [
+            (
+                "filter_enabled",
+                "ALTER TABLE env_audit_meta ADD COLUMN filter_enabled INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "watch_active_profile",
+                "ALTER TABLE env_audit_meta ADD COLUMN watch_active_profile INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "watch_rules_json",
+                "ALTER TABLE env_audit_meta ADD COLUMN watch_rules_json TEXT",
+            ),
+            (
+                "active_profile_keys_json",
+                "ALTER TABLE env_audit_meta ADD COLUMN active_profile_keys_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+        ];
+
+        for (col_name, sql) in alter_stmts {
+            if !cols.iter().any(|c| c == col_name) {
+                conn.execute(sql, [])
+                    .map_err(|e| EngineError::Storage(format!("迁移 env_audit_meta.{} 失败：{}", col_name, e)))?;
+            }
+        }
+        Ok(())
     }
 
     fn migrate_legacy_settings_if_unlocked(
@@ -883,20 +931,76 @@ impl Storage {
         )
         .map_err(|e| EngineError::Storage(e.to_string()))?;
         let max_entries = settings.normalized_audit_max_entries() as i64;
+        let rules_json = serde_json::to_string(&settings.env_audit_rules)
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
         conn.execute(
             "UPDATE env_audit_meta
-             SET enabled = ?1, sacl_offline = ?2, fold_self_check = ?3, max_entries = ?4
+             SET enabled = ?1,
+                 sacl_offline = ?2,
+                 fold_self_check = ?3,
+                 max_entries = ?4,
+                 filter_enabled = ?5,
+                 watch_active_profile = ?6,
+                 watch_rules_json = ?7
              WHERE singleton = 1",
             params![
                 if settings.env_audit_enabled { 1 } else { 0 },
                 if settings.env_audit_sacl_offline { 1 } else { 0 },
                 if settings.env_audit_fold_self_check { 1 } else { 0 },
                 max_entries,
+                if settings.env_audit_filter_enabled { 1 } else { 0 },
+                if settings.env_audit_watch_active_profile { 1 } else { 0 },
+                rules_json,
             ],
         )
         .map_err(|e| EngineError::Storage(e.to_string()))?;
         Self::prune_env_access_logs_conn(&conn, max_entries as usize, true)?;
         Ok(())
+    }
+
+    /// Synchronize plaintext audit metadata (rules, switches, and active profile variable names — never values)
+    /// once the database is unlocked at startup or after unlock.
+    pub fn sync_env_audit_meta_from_unlocked(
+        &self,
+        settings: &AppSettings,
+        applied: Option<&AppliedState>,
+    ) -> Result<(), EngineError> {
+        let max_entries = settings.normalized_audit_max_entries() as i64;
+        let rules_json = serde_json::to_string(&settings.env_audit_rules)
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let active_keys_json = serde_json::to_string(&extract_applied_key_names(applied))
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE env_audit_meta
+             SET enabled = ?1,
+                 sacl_offline = ?2,
+                 fold_self_check = ?3,
+                 max_entries = ?4,
+                 filter_enabled = ?5,
+                 watch_active_profile = ?6,
+                 watch_rules_json = ?7,
+                 active_profile_keys_json = ?8
+             WHERE singleton = 1",
+            params![
+                if settings.env_audit_enabled { 1 } else { 0 },
+                if settings.env_audit_sacl_offline { 1 } else { 0 },
+                if settings.env_audit_fold_self_check { 1 } else { 0 },
+                max_entries,
+                if settings.env_audit_filter_enabled { 1 } else { 0 },
+                if settings.env_audit_watch_active_profile { 1 } else { 0 },
+                rules_json,
+                active_keys_json,
+            ],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn load_env_watch_filter(&self) -> EnvWatchFilter {
+        self.load_env_audit_meta()
+            .map(|m| EnvWatchFilter::from_meta(&m))
+            .unwrap_or_default()
     }
 
     pub fn load_env_audit_meta(&self) -> Result<EnvAuditPersistedMeta, EngineError> {
@@ -909,15 +1013,31 @@ impl Storage {
             .query_row(
                 "SELECT enabled, sacl_offline, fold_self_check, max_entries,
                         last_security_record_id, sacl_configured_by_app,
-                        prev_audit_registry_flags, prev_user_sacl_sddl, prev_system_sacl_sddl
+                        prev_audit_registry_flags, prev_user_sacl_sddl, prev_system_sacl_sddl,
+                        filter_enabled, watch_active_profile, watch_rules_json, active_profile_keys_json
                  FROM env_audit_meta WHERE singleton = 1",
                 [],
                 |r| {
+                    let watch_rules_raw: Option<String> = r.get(11)?;
+                    let watch_rules: Vec<EnvAuditWatchRule> = match watch_rules_raw {
+                        Some(ref s) => serde_json::from_str(s)
+                            .unwrap_or_else(|_| default_env_audit_watch_rules()),
+                        None => default_env_audit_watch_rules(),
+                    };
+                    let active_keys_raw: Option<String> = r.get(12)?;
+                    let active_profile_keys: Vec<String> = active_keys_raw
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+
                     Ok(EnvAuditPersistedMeta {
                         enabled: r.get::<_, i64>(0)? != 0,
                         sacl_offline: r.get::<_, i64>(1)? != 0,
                         fold_self_check: r.get::<_, i64>(2)? != 0,
                         max_entries: (r.get::<_, i64>(3)?.clamp(200, 50_000)) as usize,
+                        filter_enabled: r.get::<_, i64>(9)? != 0,
+                        watch_active_profile: r.get::<_, i64>(10)? != 0,
+                        watch_rules,
+                        active_profile_keys,
                         last_security_record_id: r.get::<_, i64>(4)?.max(0) as u64,
                         sacl_configured_by_app: r.get::<_, i64>(5)? != 0,
                         prev_audit_registry_flags: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
@@ -1405,11 +1525,19 @@ impl Storage {
                 .optional()
                 .map_err(|e| EngineError::Storage(e.to_string()))?;
             if let Some(blob) = applied_blob {
-                if self.crypto.decrypt(&blob).is_err() {
-                    removed += tx
-                        .execute("DELETE FROM applied_state WHERE singleton = 1", [])
-                        .map_err(|e| EngineError::Storage(e.to_string()))?;
+                match self.crypto.decrypt(&blob).ok().and_then(|p| serde_json::from_slice::<AppliedState>(&p).ok()) {
+                    Some(valid_applied) => {
+                        update_active_profile_keys_tx(&tx, Some(&valid_applied))?;
+                    }
+                    None => {
+                        removed += tx
+                            .execute("DELETE FROM applied_state WHERE singleton = 1", [])
+                            .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        update_active_profile_keys_tx(&tx, None)?;
+                    }
                 }
+            } else {
+                update_active_profile_keys_tx(&tx, None)?;
             }
 
             // 4. pending_recovery
@@ -1493,6 +1621,27 @@ impl Storage {
         self.clear_read_only_error();
         Ok(cleaned)
     }
+}
+
+fn extract_applied_key_names(applied: Option<&AppliedState>) -> Vec<String> {
+    match applied {
+        None => Vec::new(),
+        Some(a) => a.managed_keys.values().map(|m| m.key.clone()).collect(),
+    }
+}
+
+fn update_active_profile_keys_tx(
+    tx: &rusqlite::Transaction<'_>,
+    applied: Option<&AppliedState>,
+) -> Result<(), EngineError> {
+    let keys_json = serde_json::to_string(&extract_applied_key_names(applied))
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+    tx.execute(
+        "UPDATE env_audit_meta SET active_profile_keys_json = ?1 WHERE singleton = 1",
+        params![keys_json],
+    )
+    .map_err(|e| EngineError::Storage(e.to_string()))?;
+    Ok(())
 }
 
 fn insert_history_row(tx: &rusqlite::Transaction<'_>, h: &HistoryEntry) -> Result<(), EngineError> {
@@ -1644,6 +1793,7 @@ impl StateStore for Storage {
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
             }
         }
+        update_active_profile_keys_tx(&tx, new_applied)?;
 
         if let Some((pid, rev, blob)) = conf_enc {
             tx.execute(
@@ -1690,6 +1840,7 @@ impl StateStore for Storage {
                     .map_err(|e| EngineError::Storage(e.to_string()))?;
             }
         }
+        update_active_profile_keys_tx(&tx, new_applied)?;
         insert_history_row(&tx, history)?;
         tx.execute("DELETE FROM pending_recovery WHERE singleton = 1", [])
             .map_err(|e| EngineError::Storage(e.to_string()))?;
@@ -1990,5 +2141,118 @@ mod tests {
         let after_prune = storage.list_env_access_logs(1000, true).unwrap();
         assert_eq!(after_prune.len(), 200);
         assert_eq!(after_prune[0].target_key, "KEY_279");
+    }
+
+    #[test]
+    fn env_audit_meta_migrates_v022_schema_and_syncs_active_profile_keys_without_values() {
+        use crate::core::model::{ManagedKeyState, RegistryValue};
+
+        let db_path =
+            std::env::temp_dir().join(format!("switchenv_v022_audit_{}.db", Uuid::new_v4()));
+
+        // Simulate a v0.2.2 database with the old 10-column `env_audit_meta` table
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE env_audit_meta (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     sacl_offline INTEGER NOT NULL DEFAULT 1,
+                     fold_self_check INTEGER NOT NULL DEFAULT 1,
+                     max_entries INTEGER NOT NULL DEFAULT 5000,
+                     last_security_record_id INTEGER NOT NULL DEFAULT 42,
+                     sacl_configured_by_app INTEGER NOT NULL DEFAULT 0,
+                     prev_audit_registry_flags INTEGER,
+                     prev_user_sacl_sddl TEXT,
+                     prev_system_sacl_sddl TEXT
+                 );
+                 INSERT INTO env_audit_meta (singleton, last_security_record_id) VALUES (1, 42);",
+            )
+            .unwrap();
+        }
+
+        let pqc = Arc::new(PqcEnvelopeCrypto::generate_ephemeral().unwrap());
+        let storage = Storage::open_path(&db_path, pqc).unwrap();
+
+        let meta = storage.load_env_audit_meta().unwrap();
+        assert_eq!(meta.last_security_record_id, 42);
+        assert!(meta.filter_enabled);
+        assert!(meta.watch_active_profile);
+        assert_eq!(meta.watch_rules.len(), 2);
+        assert_eq!(meta.watch_rules[0].pattern, "key");
+        assert_eq!(meta.watch_rules[1].pattern, "aliyun");
+        assert!(meta.active_profile_keys.is_empty());
+
+        // Commit an active profile containing a super-secret value
+        let secret_val = "TOP_SECRET_NEVER_IN_AUDIT_META_998877";
+        let mut managed = BTreeMap::new();
+        managed.insert(
+            "CUSTOM_SERVICE_ENDPOINT".to_string(),
+            ManagedKeyState {
+                key: "Custom_Service_Endpoint".to_string(),
+                baseline: BaselineValue::Missing,
+                expected: BaselineValue::Present(RegistryValue::new_sz(
+                    "Custom_Service_Endpoint",
+                    secret_val,
+                )),
+            },
+        );
+        let applied = AppliedState {
+            profile_id: "p1".to_string(),
+            profile_name: "Dev".to_string(),
+            revision: 1,
+            managed_keys: managed,
+            applied_at: Utc::now(),
+        };
+        let hist = HistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            kind: HistoryActionKind::Apply,
+            summary: "Apply Dev".to_string(),
+            success: true,
+            error_code: None,
+            profile_id: Some("p1".to_string()),
+            profile_revision: Some(1),
+            backup_id: None,
+            backup_kind: None,
+        };
+        storage.commit_switch_tx(Some(&applied), None, &hist).unwrap();
+
+        let meta_after = storage.load_env_audit_meta().unwrap();
+        assert_eq!(
+            meta_after.active_profile_keys,
+            vec!["Custom_Service_Endpoint".to_string()]
+        );
+        let filter = storage.load_env_watch_filter();
+        assert!(filter.matches_key(EnvScope::User, "CUSTOM_SERVICE_ENDPOINT"));
+
+        // Verify raw SQLite `env_audit_meta` contains ONLY the key name and NEVER `secret_val`
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let raw_keys: String = conn
+                .query_row(
+                    "SELECT active_profile_keys_json FROM env_audit_meta WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw_keys.contains("Custom_Service_Endpoint"));
+            assert!(!raw_keys.contains(secret_val));
+        }
+
+        // Deactivate -> active_profile_keys cleared
+        let hist_off = HistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: HistoryActionKind::Deactivate,
+            ..hist
+        };
+        storage.commit_switch_tx(None, None, &hist_off).unwrap();
+        assert!(storage
+            .load_env_audit_meta()
+            .unwrap()
+            .active_profile_keys
+            .is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

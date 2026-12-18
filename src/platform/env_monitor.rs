@@ -1,11 +1,12 @@
 use crate::core::model::{
     EnvAccessCaptureChannel, EnvAccessKind, EnvAccessLogEntry, EnvAccessOrigin,
-    EnvAuditEngineStatus, EnvScope,
+    EnvAuditEngineStatus, EnvScope, EnvWatchFilter,
 };
 use crate::i18n::{is_en, tr};
 use crate::platform::audit::bump_env_audit_epoch;
 use crate::platform::windows::{
-    current_user_sid_string, is_process_elevated, run_self_elevated_and_wait,
+    current_user_sid_string, is_process_elevated, list_env_registry_key_names,
+    run_self_elevated_and_wait,
 };
 use crate::storage::Storage;
 use chrono::{DateTime, TimeZone, Utc};
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -1031,9 +1032,13 @@ fn render_evt_xml(event_handle: EVT_HANDLE) -> Option<String> {
 }
 
 /// Incrementally pull unread Security Event 4663 registry-read records into `Storage`.
+/// When `etw_active_since` is `Some(since)`, events occurring at or after `since` were already
+/// evaluated with exact variable-name (`ValueName`) precision by Live Kernel ETW, so only
+/// `last_security_record_id` is advanced without re-inserting coarse key-level 4663 rows.
 pub fn sync_offline_security_4663_logs(
     storage: &Storage,
     preferred_user_sid: Option<&str>,
+    etw_active_since: Option<DateTime<Utc>>,
 ) -> Result<usize, String> {
     let meta = storage.load_env_audit_meta().map_err(|e| {
         bi_err(
@@ -1047,6 +1052,7 @@ pub fn sync_offline_security_4663_logs(
 
     enable_security_privilege()?;
 
+    let watch_snap = LiveWatchSnapshot::from_storage(storage);
     let mut last_id = meta.last_security_record_id;
     let channel_w = to_wide_nul("Security");
 
@@ -1146,11 +1152,27 @@ pub fn sync_offline_security_4663_logs(
                             max_seen_id = rid;
                         }
                     }
-                    if let Some(entry) = parsed {
-                        // Current running desktop GUI process is already tracked via `SelfHook`
+                    if let Some(mut entry) = parsed {
+                        // Current running desktop GUI process is already tracked via `SelfHook`;
+                        // events during an active Live Kernel ETW session (`timestamp >= etw_active_since`)
+                        // are already captured/filtered with exact `ValueName` precision by ETW.
+                        let covered_by_live_etw = etw_active_since
+                            .is_some_and(|since| entry.timestamp >= since);
                         if entry.process_id != self_pid
+                            && !covered_by_live_etw
                             && (last_id > 0 || entry.timestamp >= cutoff_initial)
                         {
+                            if watch_snap.filter.filter_enabled {
+                                let matched = watch_snap.matched_keys_for_scope(entry.scope);
+                                if matched.is_empty() {
+                                    let _ = EvtClose(evt_h);
+                                    continue;
+                                }
+                                let (tkey, cnt) =
+                                    watch_snap.filter.format_wildcard_target(matched, "*", 1);
+                                entry.target_key = tkey;
+                                entry.item_count = cnt;
+                            }
                             matched_entries.push(entry);
                         }
                     }
@@ -1203,11 +1225,56 @@ enum RawEtwHit {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+struct LiveWatchSnapshot {
+    filter: EnvWatchFilter,
+    matched_system_keys: Vec<String>,
+    matched_user_keys: Vec<String>,
+    reg_names_refreshed_at: Option<Instant>,
+}
+
+impl LiveWatchSnapshot {
+    fn from_storage(storage: &Storage) -> Self {
+        Self::from_filter(storage.load_env_watch_filter())
+    }
+
+    fn from_filter(filter: EnvWatchFilter) -> Self {
+        let (matched_system_keys, matched_user_keys, reg_names_refreshed_at) =
+            if filter.filter_enabled {
+                let sys_names = list_env_registry_key_names(EnvScope::System);
+                let usr_names = list_env_registry_key_names(EnvScope::User);
+                let ms = filter
+                    .match_enumerated_keys(EnvScope::System, sys_names.iter().map(|s| s.as_str()))
+                    .unwrap_or_default();
+                let mu = filter
+                    .match_enumerated_keys(EnvScope::User, usr_names.iter().map(|s| s.as_str()))
+                    .unwrap_or_default();
+                (ms, mu, Some(Instant::now()))
+            } else {
+                (Vec::new(), Vec::new(), None)
+            };
+        Self {
+            filter,
+            matched_system_keys,
+            matched_user_keys,
+            reg_names_refreshed_at,
+        }
+    }
+
+    fn matched_keys_for_scope(&self, scope: EnvScope) -> &[String] {
+        match scope {
+            EnvScope::System => &self.matched_system_keys,
+            EnvScope::User => &self.matched_user_keys,
+        }
+    }
+}
+
 struct EtwCallbackContext {
     self_pid: u32,
     preferred_user_sid: Option<String>,
     paused: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    watch_state: Arc<RwLock<LiveWatchSnapshot>>,
     tx: Sender<RawEtwHit>,
     /// Kernel `KeyObject` pointer -> classified `EnvScope` (System or User).
     env_key_objects: Mutex<HashMap<u64, EnvScope>>,
@@ -1442,6 +1509,12 @@ impl EtwCallbackContext {
             value_name
         };
 
+        if let Ok(snap) = self.watch_state.read() {
+            if !snap.filter.matches_key(scope, &display_val) {
+                return;
+            }
+        }
+
         let _ = self.tx.send(RawEtwHit::QueryValue {
             timestamp: filetime_i64_to_utc(ts_filetime),
             pid,
@@ -1563,8 +1636,10 @@ struct PendingAggregatedEvent {
 
 pub struct EnvAuditMonitor {
     status: Arc<Mutex<EnvAuditEngineStatus>>,
+    etw_active_since: Arc<Mutex<Option<DateTime<Utc>>>>,
     paused: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    watch_state: Arc<RwLock<LiveWatchSnapshot>>,
     session_lifecycle_lock: Arc<Mutex<()>>,
     etw_thread: Option<JoinHandle<()>>,
     sink_thread: Option<JoinHandle<()>>,
@@ -1583,11 +1658,22 @@ impl EnvAuditMonitor {
                 is_elevated: is_process_elevated(),
                 ..EnvAuditEngineStatus::default()
             })),
+            etw_active_since: Arc::new(Mutex::new(None)),
             paused: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            watch_state: Arc::new(RwLock::new(LiveWatchSnapshot::default())),
             session_lifecycle_lock: Arc::new(Mutex::new(())),
             etw_thread: None,
             sink_thread: None,
+        }
+    }
+
+    /// Hot-reload watch rules, active profile keys, and scope registry key names into memory
+    /// without restarting the live Kernel ETW trace session.
+    pub fn refresh_watch_filter(&self, storage: &Storage) {
+        let next = LiveWatchSnapshot::from_storage(storage);
+        if let Ok(mut guard) = self.watch_state.write() {
+            *guard = next;
         }
     }
 
@@ -1615,6 +1701,7 @@ impl EnvAuditMonitor {
         if let Some(h) = self.sink_thread.take() {
             let _ = h.join();
         }
+        *self.etw_active_since.lock().unwrap() = None;
         let mut st = self.status.lock().unwrap();
         st.etw_running = false;
     }
@@ -1625,6 +1712,7 @@ impl EnvAuditMonitor {
         self.stop();
 
         let meta = storage.load_env_audit_meta().unwrap_or_default();
+        self.refresh_watch_filter(&storage);
         let elevated = is_process_elevated();
         let user_sid = current_user_sid_string();
 
@@ -1714,9 +1802,9 @@ impl EnvAuditMonitor {
             self.status.lock().unwrap().sacl_active = false;
         }
 
-        // 2. Perform initial offline Security 4663 incremental catch-up immediately.
+        // 2. Perform initial offline Security 4663 incremental catch-up immediately (before ETW starts).
         if meta.sacl_offline {
-            match sync_offline_security_4663_logs(&storage, user_sid.as_deref()) {
+            match sync_offline_security_4663_logs(&storage, user_sid.as_deref(), None) {
                 Ok(cnt) => {
                     self.status.lock().unwrap().last_offline_sync_count = cnt;
                     if cnt > 0 {
@@ -1749,6 +1837,8 @@ impl EnvAuditMonitor {
         let sink_sid = user_sid.clone();
         let sink_sacl_enabled = meta.sacl_offline;
         let sink_status = status_arc.clone();
+        let sink_watch = self.watch_state.clone();
+        let sink_etw_since = self.etw_active_since.clone();
 
         let sink_handle = thread::Builder::new()
             .name("switchenv-audit-sink".to_string())
@@ -1762,6 +1852,8 @@ impl EnvAuditMonitor {
                     sink_sid,
                     sink_sacl_enabled,
                     sink_status,
+                    sink_etw_since,
+                    sink_watch,
                 );
             })
             .ok();
@@ -1769,7 +1861,9 @@ impl EnvAuditMonitor {
         let etw_stop = stop_flag.clone();
         let etw_paused = paused.clone();
         let etw_status = status_arc.clone();
+        let etw_since = self.etw_active_since.clone();
         let etw_lifecycle = self.session_lifecycle_lock.clone();
+        let etw_watch = self.watch_state.clone();
         let etw_waker = waker;
 
         let etw_handle = thread::Builder::new()
@@ -1780,8 +1874,10 @@ impl EnvAuditMonitor {
                     user_sid,
                     etw_paused,
                     etw_stop,
+                    etw_watch,
                     etw_lifecycle,
                     etw_status,
+                    etw_since,
                     etw_waker,
                 );
             })
@@ -1796,7 +1892,8 @@ impl EnvAuditMonitor {
             return;
         }
         let sid = current_user_sid_string();
-        if let Ok(cnt) = sync_offline_security_4663_logs(storage, sid.as_deref()) {
+        let active_since = *self.etw_active_since.lock().unwrap();
+        if let Ok(cnt) = sync_offline_security_4663_logs(storage, sid.as_deref(), active_since) {
             if cnt > 0 {
                 self.status.lock().unwrap().last_offline_sync_count += cnt;
                 if notify_ui {
@@ -1816,13 +1913,16 @@ impl Drop for EnvAuditMonitor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_live_etw_trace_thread(
     tx: Sender<RawEtwHit>,
     preferred_user_sid: Option<String>,
     paused: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    watch_state: Arc<RwLock<LiveWatchSnapshot>>,
     lifecycle_lock: Arc<Mutex<()>>,
     status: Arc<Mutex<EnvAuditEngineStatus>>,
+    etw_active_since: Arc<Mutex<Option<DateTime<Utc>>>>,
     waker: Option<Waker>,
 ) {
     unsafe {
@@ -1896,6 +1996,7 @@ fn run_live_etw_trace_thread(
                 preferred_user_sid,
                 paused,
                 stop_flag: stop_flag.clone(),
+                watch_state,
                 tx,
                 env_key_objects: Mutex::new(HashMap::with_capacity(64)),
                 parent_base_objects: Mutex::new(HashMap::with_capacity(128)),
@@ -1928,6 +2029,7 @@ fn run_live_etw_trace_thread(
             }
 
             {
+                *etw_active_since.lock().unwrap() = Some(Utc::now());
                 let mut st = status.lock().unwrap();
                 st.etw_running = true;
                 st.etw_error = None;
@@ -1945,6 +2047,7 @@ fn run_live_etw_trace_thread(
         stop_etw_session_by_name();
         let _ = Box::from_raw(ctx_ptr);
 
+        *etw_active_since.lock().unwrap() = None;
         status.lock().unwrap().etw_running = false;
     }
 }
@@ -1959,6 +2062,8 @@ fn run_audit_sink_loop(
     preferred_user_sid: Option<String>,
     sacl_enabled: bool,
     status: Arc<Mutex<EnvAuditEngineStatus>>,
+    etw_active_since: Arc<Mutex<Option<DateTime<Utc>>>>,
+    watch_state: Arc<RwLock<LiveWatchSnapshot>>,
 ) {
     let mut proc_cache = ProcessCache::new();
     let app_dir = std::env::current_exe()
@@ -1970,6 +2075,7 @@ fn run_audit_sink_loop(
     let burst_window = Duration::from_millis(240);
     let max_hold = Duration::from_millis(800);
     let mut last_offline_poll = Instant::now();
+    let mut last_watch_refresh = Instant::now();
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -2050,6 +2156,34 @@ fn run_audit_sink_loop(
                     if paused.load(Ordering::Relaxed) {
                         continue;
                     }
+                    // Lazily refresh registry key names at most once every 30s on actual enumeration
+                    // so idle background operation never touches SACL-instrumented registry keys.
+                    let need_lazy_reg_refresh = watch_state.read().ok().is_some_and(|s| {
+                        s.filter.filter_enabled
+                            && s.reg_names_refreshed_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                    });
+                    if need_lazy_reg_refresh {
+                        let refreshed = LiveWatchSnapshot::from_storage(&storage);
+                        if let Ok(mut guard) = watch_state.write() {
+                            *guard = refreshed;
+                        }
+                    }
+
+                    let enum_target_key = if let Ok(snap) = watch_state.read() {
+                        if snap.filter.filter_enabled {
+                            let matched = snap.matched_keys_for_scope(scope);
+                            if matched.is_empty() {
+                                continue;
+                            }
+                            snap.filter.format_wildcard_target(matched, "*", 1).0
+                        } else {
+                            "*".to_string()
+                        }
+                    } else {
+                        "*".to_string()
+                    };
+
                     let scope_tag = if scope == EnvScope::System { 1 } else { 0 };
                     let agg_key = (pid, scope_tag, true, "*".to_string());
                     let now_inst = Instant::now();
@@ -2057,6 +2191,7 @@ fn run_audit_sink_loop(
                     if let Some(existing) = pending.get_mut(&agg_key) {
                         existing.last_seen = now_inst;
                         existing.entry.item_count = existing.entry.item_count.saturating_add(1);
+                        existing.entry.target_key = enum_target_key;
                         if nt_status == 0 {
                             existing.entry.hit = true;
                         }
@@ -2071,7 +2206,7 @@ fn run_audit_sink_loop(
                             origin,
                             channel: EnvAccessCaptureChannel::KernelEtw,
                             access_kind: EnvAccessKind::Enumerate,
-                            target_key: "*".to_string(),
+                            target_key: enum_target_key,
                             item_count: 1,
                             process_id: pid,
                             process_name: pname,
@@ -2126,15 +2261,37 @@ fn run_audit_sink_loop(
             }
         }
 
-        // Periodic 15-second incremental Security Event 4663 sync when SACL mode is enabled
+        // Periodic 4-second SQLite-only check for cross-process `switchenv-cli use / off` updates
+        // (avoids opening SACL-instrumented registry keys unless `EnvWatchFilter` actually changed).
+        if !paused.load(Ordering::Relaxed) && last_watch_refresh.elapsed() >= Duration::from_secs(4)
+        {
+            last_watch_refresh = Instant::now();
+            let latest_filter = storage.load_env_watch_filter();
+            let changed = watch_state
+                .read()
+                .map(|s| s.filter != latest_filter)
+                .unwrap_or(true);
+            if changed {
+                let fresh = LiveWatchSnapshot::from_filter(latest_filter);
+                if let Ok(mut guard) = watch_state.write() {
+                    *guard = fresh;
+                }
+            }
+        }
+
+        // Periodic 15-second Security Event 4663 fallback poll ONLY if Live Kernel ETW failed to start
+        let live_etw_since = *etw_active_since.lock().unwrap();
         if sacl_enabled
+            && live_etw_since.is_none()
             && !paused.load(Ordering::Relaxed)
             && last_offline_poll.elapsed() >= Duration::from_secs(15)
         {
             last_offline_poll = Instant::now();
-            if let Ok(cnt) =
-                sync_offline_security_4663_logs(&storage, preferred_user_sid.as_deref())
-            {
+            if let Ok(cnt) = sync_offline_security_4663_logs(
+                &storage,
+                preferred_user_sid.as_deref(),
+                live_etw_since,
+            ) {
                 if cnt > 0 {
                     status.lock().unwrap().last_offline_sync_count += cnt;
                     bump_env_audit_epoch();
@@ -2146,10 +2303,21 @@ fn run_audit_sink_loop(
         }
     }
 
-    // Final flush on shutdown
+    // Final flush & Security 4663 high-water cursor advance on shutdown so online-period 4663 events
+    // are marked consumed before SwitchEnv goes offline.
     if !pending.is_empty() {
         let remaining: Vec<EnvAccessLogEntry> = pending.into_values().map(|v| v.entry).collect();
         let _ = storage.record_env_access_logs(&remaining);
+    }
+    if sacl_enabled {
+        let live_since = *etw_active_since.lock().unwrap();
+        if live_since.is_some() {
+            let _ = sync_offline_security_4663_logs(
+                &storage,
+                preferred_user_sid.as_deref(),
+                live_since,
+            );
+        }
     }
 }
 
