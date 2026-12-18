@@ -50,6 +50,49 @@ impl PqcEnvelopeCrypto {
         })
     }
 
+    /// Export raw master keypair bytes (`"SWPQCKEY" || ek_bytes || dk_bytes`) wrapped in `Zeroizing`.
+    pub fn to_keypair_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let ek_bytes = self.ek.clone().into_bytes();
+        let dk_bytes = Zeroizing::new(self.dk.clone().into_bytes());
+        let mut plain = Zeroizing::new(Vec::with_capacity(
+            KEY_FILE_MAGIC.len() + ml_kem_1024::EK_LEN + ml_kem_1024::DK_LEN,
+        ));
+        plain.extend_from_slice(KEY_FILE_MAGIC);
+        plain.extend_from_slice(&ek_bytes);
+        plain.extend_from_slice(&*dk_bytes);
+        plain
+    }
+
+    /// Validate `"SWPQCKEY"` magic and keypair length, reconstructing `PqcEnvelopeCrypto`.
+    pub fn from_keypair_bytes(
+        plain: &[u8],
+        legacy_fallback: Option<Arc<dyn CryptoProvider>>,
+    ) -> Result<Self, String> {
+        let expected_len = KEY_FILE_MAGIC.len() + ml_kem_1024::EK_LEN + ml_kem_1024::DK_LEN;
+        if plain.len() != expected_len || &plain[..KEY_FILE_MAGIC.len()] != KEY_FILE_MAGIC {
+            return Err("后量子主密钥文件格式损坏".to_string());
+        }
+        let ek_start = KEY_FILE_MAGIC.len();
+        let dk_start = ek_start + ml_kem_1024::EK_LEN;
+        let ek_arr: [u8; ml_kem_1024::EK_LEN] = plain[ek_start..dk_start]
+            .try_into()
+            .map_err(|_| "ML-KEM-1024 公钥长度异常".to_string())?;
+        let dk_arr: Zeroizing<[u8; ml_kem_1024::DK_LEN]> = Zeroizing::new(
+            plain[dk_start..]
+                .try_into()
+                .map_err(|_| "ML-KEM-1024 私钥长度异常".to_string())?,
+        );
+        let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr)
+            .map_err(|e| format!("解析 ML-KEM-1024 公钥失败：{:?}", e))?;
+        let dk = ml_kem_1024::DecapsKey::try_from_bytes(*dk_arr)
+            .map_err(|e| format!("解析 ML-KEM-1024 私钥失败：{:?}", e))?;
+        Ok(Self {
+            ek,
+            dk,
+            legacy_fallback,
+        })
+    }
+
     /// Load an existing DPAPI-protected ML-KEM-1024 master keypair from `key_path`,
     /// or generate and persist a new one on first run.
     pub fn load_or_create(
@@ -64,27 +107,7 @@ impl PqcEnvelopeCrypto {
                     .decrypt(&encrypted)
                     .map_err(|e| format!("解密后量子主密钥失败：{}", e))?,
             );
-            let expected_len = KEY_FILE_MAGIC.len() + ml_kem_1024::EK_LEN + ml_kem_1024::DK_LEN;
-            if plain.len() != expected_len || &plain[..KEY_FILE_MAGIC.len()] != KEY_FILE_MAGIC {
-                return Err("后量子主密钥文件格式损坏".to_string());
-            }
-            let ek_start = KEY_FILE_MAGIC.len();
-            let dk_start = ek_start + ml_kem_1024::EK_LEN;
-            let ek_arr: [u8; ml_kem_1024::EK_LEN] = plain[ek_start..dk_start]
-                .try_into()
-                .map_err(|_| "ML-KEM-1024 公钥长度异常".to_string())?;
-            let dk_arr: [u8; ml_kem_1024::DK_LEN] = plain[dk_start..]
-                .try_into()
-                .map_err(|_| "ML-KEM-1024 私钥长度异常".to_string())?;
-            let ek = ml_kem_1024::EncapsKey::try_from_bytes(ek_arr)
-                .map_err(|e| format!("解析 ML-KEM-1024 公钥失败：{:?}", e))?;
-            let dk = ml_kem_1024::DecapsKey::try_from_bytes(dk_arr)
-                .map_err(|e| format!("解析 ML-KEM-1024 私钥失败：{:?}", e))?;
-            Ok(Self {
-                ek,
-                dk,
-                legacy_fallback: Some(key_protector),
-            })
+            Self::from_keypair_bytes(&plain, Some(key_protector))
         } else {
             if let Some(parent) = key_path.parent() {
                 std::fs::create_dir_all(parent)
@@ -92,14 +115,12 @@ impl PqcEnvelopeCrypto {
             }
             let (ek, dk) = ml_kem_1024::KG::try_keygen()
                 .map_err(|e| format!("生成 ML-KEM-1024 密钥对失败：{:?}", e))?;
-            let ek_bytes = ek.clone().into_bytes();
-            let dk_bytes = Zeroizing::new(dk.clone().into_bytes());
-            let mut plain = Zeroizing::new(Vec::with_capacity(
-                KEY_FILE_MAGIC.len() + ml_kem_1024::EK_LEN + ml_kem_1024::DK_LEN,
-            ));
-            plain.extend_from_slice(KEY_FILE_MAGIC);
-            plain.extend_from_slice(&ek_bytes);
-            plain.extend_from_slice(&*dk_bytes);
+            let pqc = Self {
+                ek,
+                dk,
+                legacy_fallback: Some(key_protector.clone()),
+            };
+            let plain = pqc.to_keypair_bytes();
 
             let encrypted = key_protector
                 .encrypt(&plain)
@@ -107,11 +128,7 @@ impl PqcEnvelopeCrypto {
             std::fs::write(key_path, encrypted)
                 .map_err(|e| format!("写入后量子主密钥文件失败：{}", e))?;
 
-            Ok(Self {
-                ek,
-                dk,
-                legacy_fallback: Some(key_protector),
-            })
+            Ok(pqc)
         }
     }
 
@@ -246,5 +263,21 @@ mod tests {
         let last = tampered_payload.len() - 1;
         tampered_payload[last] ^= 0x01;
         assert!(pqc.decrypt(&tampered_payload).is_err());
+    }
+
+    #[test]
+    fn pqc_keypair_bytes_export_and_import_roundtrip() {
+        let pqc1 = PqcEnvelopeCrypto::generate_ephemeral().unwrap();
+        let ct = pqc1.encrypt(b"cross-mode-keypair-test").unwrap();
+
+        let exported = pqc1.to_keypair_bytes();
+        assert!(exported.starts_with(b"SWPQCKEY"));
+
+        let pqc2 = PqcEnvelopeCrypto::from_keypair_bytes(&exported, None).unwrap();
+        assert_eq!(pqc2.decrypt(&ct).unwrap(), b"cross-mode-keypair-test");
+
+        // Invalid magic or truncated bytes are rejected
+        assert!(PqcEnvelopeCrypto::from_keypair_bytes(b"BADMAGIC", None).is_err());
+        assert!(PqcEnvelopeCrypto::from_keypair_bytes(&exported[..32], None).is_err());
     }
 }

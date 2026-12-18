@@ -10,14 +10,15 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_TIMEOUT, HANDLE, HLOCAL, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, ERROR_TIMEOUT,
+    HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -41,22 +42,26 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
-    REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
-    CreateMutexW, CreateProcessW, GetCurrentProcess, OpenProcessToken, CREATE_NEW_CONSOLE,
-    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateMutexW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+    WaitForSingleObject, CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, INFINITE,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    ShellExecuteExW, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP,
+    CreateBitmap, CreateDIBSection, DeleteObject, InvalidateRect, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -172,13 +177,115 @@ impl WindowsEnvStore {
         subkey: &str,
         key: &str,
     ) -> Result<BaselineValue, EngineError> {
-        // First enumerate to find exact original casing (Windows registry value names are case-insensitive)
-        let all = self.list_values_from(root, subkey)?;
-        let norm = normalize_key(key);
-        if let Some((_, val)) = all.into_iter().find(|(k, _)| normalize_key(k) == norm) {
-            return Ok(BaselineValue::Present(val));
+        unsafe {
+            let subkey_w = to_wide_nul(subkey);
+            let mut hkey = HKEY::default();
+            let status = RegOpenKeyExW(root, PCWSTR(subkey_w.as_ptr()), 0, KEY_READ, &mut hkey);
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(BaselineValue::Missing);
+            }
+            if status != ERROR_SUCCESS {
+                return Err(EngineError::RegistryRead {
+                    key: subkey.to_string(),
+                    message: format!("RegOpenKeyExW 返回 {:?}", status),
+                });
+            }
+
+            let key_w = to_wide_nul(key);
+            let mut val_type = REG_VALUE_TYPE::default();
+            let mut data_len = 0u32;
+            let probe = RegQueryValueExW(
+                hkey,
+                PCWSTR(key_w.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut data_len),
+            );
+            if probe == ERROR_FILE_NOT_FOUND {
+                let _ = RegCloseKey(hkey);
+                return Ok(BaselineValue::Missing);
+            }
+            if probe != ERROR_SUCCESS && probe != ERROR_MORE_DATA {
+                let _ = RegCloseKey(hkey);
+                return Err(EngineError::RegistryRead {
+                    key: format!("{}\\{}", subkey, key),
+                    message: format!("RegQueryValueExW 返回 {:?}", probe),
+                });
+            }
+
+            let mut data_buf = vec![0u8; data_len as usize];
+            loop {
+                let mut read_len = data_buf.len() as u32;
+                let st = RegQueryValueExW(
+                    hkey,
+                    PCWSTR(key_w.as_ptr()),
+                    None,
+                    Some(&mut val_type),
+                    Some(data_buf.as_mut_ptr()),
+                    Some(&mut read_len),
+                );
+                if st == ERROR_MORE_DATA {
+                    data_buf.resize(read_len as usize + 64, 0);
+                    continue;
+                }
+                if st == ERROR_FILE_NOT_FOUND {
+                    let _ = RegCloseKey(hkey);
+                    return Ok(BaselineValue::Missing);
+                }
+                if st != ERROR_SUCCESS {
+                    let _ = RegCloseKey(hkey);
+                    return Err(EngineError::RegistryRead {
+                        key: format!("{}\\{}", subkey, key),
+                        message: format!("RegQueryValueExW 返回 {:?}", st),
+                    });
+                }
+                data_buf.truncate(read_len as usize);
+                break;
+            }
+
+            // Preserve original key name casing stored in the registry without copying other values' data.
+            let norm = normalize_key(key);
+            let mut exact_name = key.to_string();
+            let mut index = 0u32;
+            let mut name_buf = vec![0u16; 1024];
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                let st = RegEnumValueW(
+                    hkey,
+                    index,
+                    PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                if st == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if st == ERROR_MORE_DATA {
+                    name_buf.resize(name_buf.len() * 2, 0);
+                    continue;
+                }
+                if st != ERROR_SUCCESS {
+                    break;
+                }
+                let candidate = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+                if normalize_key(&candidate) == norm {
+                    exact_name = candidate;
+                    break;
+                }
+                index += 1;
+            }
+
+            let _ = RegCloseKey(hkey);
+            Ok(BaselineValue::Present(RegistryValue {
+                name: exact_name,
+                reg_type: RegType::from_raw(val_type.0),
+                raw_bytes: data_buf,
+            }))
         }
-        Ok(BaselineValue::Missing)
     }
 
     fn list_values_from(
@@ -879,7 +986,7 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-fn current_user_sid_string() -> Option<String> {
+pub fn current_user_sid_string() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
@@ -1002,6 +1109,116 @@ pub fn relaunch_as_admin() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| c == ' ' || c == '\t' || c == '\n' || c == '\x0b' || c == '"')
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Spawn the current SwitchEnv executable elevated (`runas`) with the given arguments,
+/// synchronously wait for completion, and return its exit code.
+pub fn run_self_elevated_and_wait(args: &[&str]) -> Result<i32, String> {
+    let exe = std::env::current_exe().map_err(|e| {
+        if is_en() {
+            format!("Failed to locate current executable: {}", e)
+        } else {
+            format!("无法获取当前程序路径：{}", e)
+        }
+    })?;
+    let exe_w = to_wide_nul(&exe.to_string_lossy());
+    let verb_w = to_wide_nul("runas");
+    let joined_params = args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_w = to_wide_nul(&joined_params);
+
+    unsafe {
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            hwnd: HWND::default(),
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(exe_w.as_ptr()),
+            lpParameters: PCWSTR(params_w.as_ptr()),
+            lpDirectory: PCWSTR::null(),
+            nShow: SW_HIDE.0 as i32,
+            ..Default::default()
+        };
+
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            // HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223) == 0x800704C7
+            let canceled = (e.code().0 as u32) == 0x8007_04C7 || GetLastError().0 == 1223;
+            if canceled {
+                return Err(tr(
+                    "已取消管理员权限确认（UAC），操作未执行",
+                    "Administrator elevation (UAC) was canceled; operation aborted",
+                )
+                .to_string());
+            }
+            return Err(if is_en() {
+                format!("Failed to launch elevated helper process: {}", e)
+            } else {
+                format!("启动管理员提权子进程失败：{}", e)
+            });
+        }
+
+        if sei.hProcess.is_invalid() || sei.hProcess.0.is_null() {
+            return Err(tr(
+                "管理员提权子进程未能返回有效进程句柄",
+                "Elevated helper process did not return a valid process handle",
+            )
+            .to_string());
+        }
+
+        WaitForSingleObject(sei.hProcess, INFINITE);
+
+        let mut exit_code: u32 = 1;
+        let code_res = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+        let _ = CloseHandle(sei.hProcess);
+
+        code_res.map_err(|e| {
+            if is_en() {
+                format!("Failed to read elevated helper exit code: {}", e)
+            } else {
+                format!("读取提权子进程退出码失败：{}", e)
+            }
+        })?;
+
+        Ok(exit_code as i32)
+    }
 }
 
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -1181,7 +1398,41 @@ pub fn fetch_latest_github_release(repo: &str) -> Result<LatestReleaseInfo, Stri
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_UPDATE: u32 = WM_APP + 2;
 const WM_TRAY_QUIT: u32 = WM_APP + 3;
+const WM_QUERYENDSESSION_MSG: u32 = 0x0011;
+const WM_ENDSESSION_MSG: u32 = 0x0016;
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMSUSPEND_WPARAM: u32 = 0x0004;
+const PBT_APMRESUMESUSPEND_WPARAM: u32 = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_WPARAM: u32 = 0x0012;
+const WM_DEVICECHANGE_MSG: u32 = 0x0219;
+const DBT_DEVNODES_CHANGED_WPARAM: u32 = 0x0007;
+const DBT_DEVICEARRIVAL_WPARAM: u32 = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE_WPARAM: u32 = 0x8004;
+const WM_WTSSESSION_CHANGE_MSG: u32 = 0x02B1;
+const WTS_CONSOLE_CONNECT_CODE: u32 = 0x1;
+const WTS_CONSOLE_DISCONNECT_CODE: u32 = 0x2;
+const WTS_REMOTE_CONNECT_CODE: u32 = 0x3;
+const WTS_REMOTE_DISCONNECT_CODE: u32 = 0x4;
+const WTS_SESSION_LOGOFF_CODE: u32 = 0x6;
+const WTS_SESSION_LOCK_CODE: u32 = 0x7;
+const WTS_SESSION_UNLOCK_CODE: u32 = 0x8;
 const TRAY_ICON_ID: u32 = 1;
+
+static DEVICE_CHANGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SESSION_LOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonically increasing counter incremented whenever Windows broadcasts a USB / storage
+/// hotplug notification (`WM_DEVICECHANGE`) to the tray window.
+pub fn device_change_epoch() -> u64 {
+    DEVICE_CHANGE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Monotonically increasing counter incremented whenever Windows notifies the tray window
+/// of a session lock/logoff/disconnect (`WM_WTSSESSION_CHANGE`), system sleep/hibernate
+/// (`WM_POWERBROADCAST`), or session end (`WM_QUERYENDSESSION` / `WM_ENDSESSION`).
+pub fn session_lock_epoch() -> u64 {
+    SESSION_LOCK_EPOCH.load(Ordering::SeqCst)
+}
 
 const MENU_CMD_OPEN: usize = 1001;
 const MENU_CMD_STOP: usize = 1002;
@@ -1192,6 +1443,7 @@ struct TrayShared {
     state: Mutex<TrayStateSnapshot>,
     tx: Sender<TrayEvent>,
     waker: Mutex<Option<Waker>>,
+    session_lock_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     taskbar_created_msg: Mutex<u32>,
 }
 
@@ -1214,6 +1466,7 @@ impl WindowsTray {
                     }),
                     tx: tx.clone(),
                     waker: Mutex::new(None),
+                    session_lock_cb: Mutex::new(None),
                     taskbar_created_msg: Mutex::new(0),
                 })
             })
@@ -1263,9 +1516,20 @@ impl WindowsTray {
                     }
                 };
 
-                // Allow Explorer (medium integrity) to deliver tray & taskbar messages
-                // even when SwitchEnv is running elevated as Administrator (UIPI).
+                // Register WTS session change notifications (Win+L lock, user switch, RDP disconnect, logoff).
+                let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+
+                // Allow Explorer / system (medium integrity) to deliver tray, session, power & taskbar
+                // messages even when SwitchEnv is running elevated as Administrator (UIPI).
                 let _ = ChangeWindowMessageFilterEx(hwnd, WM_TRAY_CALLBACK, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_DEVICECHANGE_MSG, MSGFLT_ALLOW, None);
+                let _ =
+                    ChangeWindowMessageFilterEx(hwnd, WM_WTSSESSION_CHANGE_MSG, MSGFLT_ALLOW, None);
+                let _ =
+                    ChangeWindowMessageFilterEx(hwnd, WM_POWERBROADCAST_MSG, MSGFLT_ALLOW, None);
+                let _ =
+                    ChangeWindowMessageFilterEx(hwnd, WM_QUERYENDSESSION_MSG, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_ENDSESSION_MSG, MSGFLT_ALLOW, None);
                 if tb_msg != 0 {
                     let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
                 }
@@ -1301,6 +1565,13 @@ impl WindowsTray {
 
     pub fn set_waker(&self, waker: Waker) {
         *self.shared.waker.lock().unwrap() = Some(waker);
+    }
+
+    pub fn set_session_lock_handler<F>(&self, handler: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        *self.shared.session_lock_cb.lock().unwrap() = Some(Box::new(handler));
     }
 
     pub fn update_state(&self, snapshot: TrayStateSnapshot) {
@@ -1510,7 +1781,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             waker.wake();
         }
         if is_exit {
+            crate::platform::usb::clear_volatile_session_keys();
             remove_tray_icon(hwnd);
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             PostQuitMessage(0);
             // If main window is hidden (SW_HIDE), Windows does not dispatch WM_PAINT/Wake;
             // ensure the process exits cleanly after giving the UI loop a brief window.
@@ -1520,6 +1793,38 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             });
         }
     }
+}
+
+unsafe fn invalidate_main_window(title: &str) {
+    let title_w = to_wide_nul(title);
+    if let Ok(main_hwnd) = FindWindowW(None, PCWSTR(title_w.as_ptr())) {
+        if !main_hwnd.0.is_null() {
+            let _ = InvalidateRect(main_hwnd, None, false);
+        }
+    }
+}
+
+unsafe fn handle_session_lock_or_leave() {
+    crate::platform::usb::clear_volatile_session_keys();
+    SESSION_LOCK_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if let Some(shared) = TRAY_SHARED.get() {
+        if let Some(ref cb) = *shared.session_lock_cb.lock().unwrap() {
+            cb();
+        }
+        if let Some(ref waker) = *shared.waker.lock().unwrap() {
+            waker.wake();
+        }
+    }
+    invalidate_main_window(crate::ui::MAIN_WINDOW_TITLE);
+}
+
+unsafe fn handle_session_resume_or_unlock() {
+    if let Some(shared) = TRAY_SHARED.get() {
+        if let Some(ref waker) = *shared.waker.lock().unwrap() {
+            waker.wake();
+        }
+    }
+    invalidate_main_window(crate::ui::MAIN_WINDOW_TITLE);
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -1564,7 +1869,69 @@ unsafe extern "system" fn tray_wnd_proc(
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_WTSSESSION_CHANGE_MSG => {
+            let code = wparam.0 as u32;
+            match code {
+                WTS_SESSION_LOCK_CODE
+                | WTS_SESSION_LOGOFF_CODE
+                | WTS_CONSOLE_DISCONNECT_CODE
+                | WTS_REMOTE_DISCONNECT_CODE => {
+                    handle_session_lock_or_leave();
+                }
+                WTS_SESSION_UNLOCK_CODE
+                | WTS_CONSOLE_CONNECT_CODE
+                | WTS_REMOTE_CONNECT_CODE => {
+                    handle_session_resume_or_unlock();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST_MSG => {
+            let pbt = wparam.0 as u32;
+            match pbt {
+                PBT_APMSUSPEND_WPARAM => {
+                    handle_session_lock_or_leave();
+                }
+                PBT_APMRESUMEAUTOMATIC_WPARAM | PBT_APMRESUMESUSPEND_WPARAM => {
+                    handle_session_resume_or_unlock();
+                }
+                _ => {}
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_QUERYENDSESSION_MSG | WM_ENDSESSION_MSG => {
+            crate::platform::usb::clear_volatile_session_keys();
+            SESSION_LOCK_EPOCH.fetch_add(1, Ordering::SeqCst);
+            if let Some(shared) = TRAY_SHARED.get() {
+                if let Some(ref cb) = *shared.session_lock_cb.lock().unwrap() {
+                    cb();
+                }
+                if let Some(ref waker) = *shared.waker.lock().unwrap() {
+                    waker.wake();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DEVICECHANGE_MSG => {
+            let ev = wparam.0 as u32;
+            if matches!(
+                ev,
+                DBT_DEVICEARRIVAL_WPARAM
+                    | DBT_DEVICEREMOVECOMPLETE_WPARAM
+                    | DBT_DEVNODES_CHANGED_WPARAM
+            ) {
+                DEVICE_CHANGE_EPOCH.fetch_add(1, Ordering::SeqCst);
+                if let Some(shared) = TRAY_SHARED.get() {
+                    if let Some(ref waker) = *shared.waker.lock().unwrap() {
+                        waker.wake();
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
         }

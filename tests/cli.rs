@@ -38,6 +38,13 @@ impl MockEnvStore {
             .insert(normalize_key(&val.name), val);
     }
 
+    fn set_system(&self, val: RegistryValue) {
+        self.system
+            .lock()
+            .unwrap()
+            .insert(normalize_key(&val.name), val);
+    }
+
     fn get_user_str(&self, key: &str) -> Option<String> {
         self.user
             .lock()
@@ -529,4 +536,59 @@ fn settings_are_encrypted_at_rest_and_legacy_plaintext_migrated() {
     assert!(storage2.load_settings().is_err());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_records_self_read_audit_logs_without_leaking_secret_values() {
+    let _lock = LANG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_language(Language::ZhCn);
+    let storage = Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap();
+    enable_cli(&storage, true);
+
+    let env = MockEnvStore::new();
+    env.set_user(RegistryValue::new_sz(
+        "SECRET_TOKEN_KEY",
+        "TOP_SECRET_VALUE_999",
+    ));
+    env.set_system(RegistryValue::new_sz(
+        "JAVA_HOME",
+        r"C:\Java\SystemJdk_SecretPath",
+    ));
+
+    storage
+        .create_profile(
+            "联调方案",
+            "",
+            "SECRET_TOKEN_KEY=NEW_SECRET_VAL_888\nJAVA_HOME=C:\\Java\\UserJdk",
+            Vec::new(),
+        )
+        .unwrap();
+
+    let out = run(&storage, &env, &["use", "联调方案", "--dry-run"]);
+    assert_eq!(out.exit_code, exit_code::OK);
+
+    let logs = storage.list_env_access_logs(50, true).unwrap();
+    assert!(
+        !logs.is_empty(),
+        "CLI dry-run switch should record self-read audit entries"
+    );
+    assert!(logs
+        .iter()
+        .all(|e| e.origin == switchenv::core::model::EnvAccessOrigin::SelfCli));
+    assert!(logs
+        .iter()
+        .any(|e| e.scope == switchenv::core::model::EnvScope::User
+            && e.target_key.contains("SECRET_TOKEN_KEY")));
+    assert!(logs
+        .iter()
+        .any(|e| e.scope == switchenv::core::model::EnvScope::System
+            && e.target_key.contains("JAVA_HOME")));
+
+    // Secret values must NEVER appear anywhere in any audit log field!
+    for entry in &logs {
+        let serialized = serde_json::to_string(entry).unwrap();
+        assert!(!serialized.contains("TOP_SECRET_VALUE_999"));
+        assert!(!serialized.contains("NEW_SECRET_VAL_888"));
+        assert!(!serialized.contains("SystemJdk_SecretPath"));
+    }
 }

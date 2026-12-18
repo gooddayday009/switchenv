@@ -1,9 +1,11 @@
+pub mod key_guard;
 pub mod pqc;
 
 use crate::core::engine::{EngineError, StateStore};
 use crate::core::model::{
-    AppSettings, AppliedState, BackupKind, BackupPayload, ConfirmationRecord, HistoryActionKind,
-    HistoryEntry, PendingRecovery, Profile,
+    AppSettings, AppliedState, BackupKind, BackupPayload, ConfirmationRecord,
+    EnvAccessCaptureChannel, EnvAccessKind, EnvAccessLogEntry, EnvAccessOrigin,
+    EnvAuditPersistedMeta, EnvScope, HistoryActionKind, HistoryEntry, PendingRecovery, Profile,
 };
 use crate::i18n::{is_en, tr};
 use chrono::{DateTime, Utc};
@@ -113,11 +115,64 @@ impl Storage {
                  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                  payload_enc BLOB NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS env_access_logs (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT NOT NULL UNIQUE,
+                 ts_unix_ms INTEGER NOT NULL,
+                 timestamp TEXT NOT NULL,
+                 scope TEXT NOT NULL,
+                 origin TEXT NOT NULL,
+                 channel TEXT NOT NULL,
+                 access_kind TEXT NOT NULL,
+                 target_key TEXT NOT NULL,
+                 item_count INTEGER NOT NULL DEFAULT 1,
+                 process_id INTEGER NOT NULL,
+                 process_name TEXT NOT NULL,
+                 process_path TEXT NOT NULL,
+                 parent_pid INTEGER,
+                 parent_name TEXT,
+                 hit INTEGER NOT NULL,
+                 detail TEXT NOT NULL,
+                 is_background_check INTEGER NOT NULL DEFAULT 0,
+                 event_record_id INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_env_access_logs_ts
+                 ON env_access_logs(ts_unix_ms DESC, seq DESC);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_env_access_logs_evt_rec
+                 ON env_access_logs(event_record_id) WHERE event_record_id IS NOT NULL;
+             CREATE TABLE IF NOT EXISTS env_audit_meta (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 sacl_offline INTEGER NOT NULL DEFAULT 1,
+                 fold_self_check INTEGER NOT NULL DEFAULT 1,
+                 max_entries INTEGER NOT NULL DEFAULT 5000,
+                 last_security_record_id INTEGER NOT NULL DEFAULT 0,
+                 sacl_configured_by_app INTEGER NOT NULL DEFAULT 0,
+                 prev_audit_registry_flags INTEGER,
+                 prev_user_sacl_sddl TEXT,
+                 prev_system_sacl_sddl TEXT
+             );
+             INSERT OR IGNORE INTO env_audit_meta (singleton) VALUES (1);
              INSERT OR IGNORE INTO schema_meta (version) VALUES (1);",
         )
         .map_err(|e| EngineError::Storage(format!("初始化数据库表结构失败：{}", e)))?;
 
-        // Migrate legacy plaintext `settings(singleton, json)` table to encrypted `payload_enc`.
+        // Migrate legacy plaintext `settings(singleton, json)` table to encrypted `payload_enc`
+        // if `crypto` is currently unlocked; if locked, defer safely without dropping the table.
+        Self::migrate_legacy_settings_if_unlocked(&conn, crypto.as_ref(), true)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+            crypto,
+            read_only_error: Mutex::new(None),
+        })
+    }
+
+    fn migrate_legacy_settings_if_unlocked(
+        conn: &Connection,
+        crypto: &dyn CryptoProvider,
+        defer_if_locked: bool,
+    ) -> Result<(), EngineError> {
         let has_legacy_json_col: bool = {
             let mut stmt = conn
                 .prepare("PRAGMA table_info(settings)")
@@ -130,58 +185,64 @@ impl Storage {
             cols.iter().any(|c| c == "json") && !cols.iter().any(|c| c == "payload_enc")
         };
 
-        if has_legacy_json_col {
-            let legacy_json: Option<String> = conn
-                .query_row("SELECT json FROM settings WHERE singleton = 1", [], |r| {
-                    r.get(0)
-                })
-                .optional()
-                .map_err(|e| EngineError::Storage(e.to_string()))?;
-
-            let migrated_blob: Option<Vec<u8>> = match legacy_json {
-                Some(s) => {
-                    let parsed: AppSettings = serde_json::from_str(&s).unwrap_or_default();
-                    let plain = serde_json::to_vec(&parsed)
-                        .map_err(|e| EngineError::Storage(format!("迁移设置序列化失败：{}", e)))?;
-                    let enc = crypto
-                        .encrypt(&plain)
-                        .map_err(|e| EngineError::Storage(format!("迁移设置加密失败：{}", e)))?;
-                    Some(enc)
-                }
-                None => None,
-            };
-
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| EngineError::Storage(e.to_string()))?;
-            tx.execute_batch(
-                "DROP TABLE settings;
-                 CREATE TABLE settings (
-                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                     payload_enc BLOB NOT NULL
-                 );",
-            )
-            .map_err(|e| EngineError::Storage(format!("重建加密 settings 表失败：{}", e)))?;
-            if let Some(blob) = migrated_blob {
-                tx.execute(
-                    "INSERT INTO settings (singleton, payload_enc) VALUES (1, ?1)",
-                    params![blob],
-                )
-                .map_err(|e| EngineError::Storage(format!("写入迁移后加密设置失败：{}", e)))?;
-            }
-            tx.commit()
-                .map_err(|e| EngineError::Storage(e.to_string()))?;
+        if !has_legacy_json_col {
+            return Ok(());
         }
 
-        Ok(Self {
-            conn: Mutex::new(conn),
-            crypto,
-            read_only_error: Mutex::new(None),
-        })
+        let legacy_json: Option<String> = conn
+            .query_row("SELECT json FROM settings WHERE singleton = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+
+        let migrated_blob: Option<Vec<u8>> = match legacy_json {
+            Some(s) => {
+                let parsed: AppSettings = serde_json::from_str(&s).unwrap_or_default();
+                let plain = serde_json::to_vec(&parsed)
+                    .map_err(|e| EngineError::Storage(format!("迁移设置序列化失败：{}", e)))?;
+                match crypto.encrypt(&plain) {
+                    Ok(enc) => Some(enc),
+                    Err(e) if defer_if_locked && key_guard::is_locked_crypto_error(&e) => {
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        return Err(EngineError::Storage(format!("迁移设置加密失败：{}", e)));
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        tx.execute_batch(
+            "DROP TABLE settings;
+             CREATE TABLE settings (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 payload_enc BLOB NOT NULL
+             );",
+        )
+        .map_err(|e| EngineError::Storage(format!("重建加密 settings 表失败：{}", e)))?;
+        if let Some(blob) = migrated_blob {
+            tx.execute(
+                "INSERT INTO settings (singleton, payload_enc) VALUES (1, ?1)",
+                params![blob],
+            )
+            .map_err(|e| EngineError::Storage(format!("写入迁移后加密设置失败：{}", e)))?;
+        }
+        tx.commit()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     pub fn read_only_error(&self) -> Option<String> {
         self.read_only_error.lock().unwrap().clone()
+    }
+
+    pub fn clear_read_only_error(&self) {
+        *self.read_only_error.lock().unwrap() = None;
     }
 
     fn check_writable(&self) -> Result<(), EngineError> {
@@ -208,7 +269,9 @@ impl Storage {
         } else {
             format!("解密 {} 失败（{}）", context, err)
         };
-        *self.read_only_error.lock().unwrap() = Some(msg.clone());
+        if !key_guard::is_locked_crypto_error(err) {
+            *self.read_only_error.lock().unwrap() = Some(msg.clone());
+        }
         EngineError::Storage(msg)
     }
 
@@ -418,6 +481,60 @@ impl Storage {
         )
         .map_err(|e| EngineError::Storage(e.to_string()))?;
         Ok(profile)
+    }
+
+    /// Import a snapshot of profiles (e.g. from a cross-PC `.swenvkey` `TransferBundle`)
+    /// encrypted under the currently unlocked `CryptoProvider` in a single SQLite transaction.
+    pub fn import_profiles_snapshot(
+        &self,
+        profiles: &[Profile],
+        overwrite_existing_ids: bool,
+    ) -> Result<usize, EngineError> {
+        self.check_writable()?;
+        if profiles.is_empty() {
+            return Ok(0);
+        }
+        let mut prepared = Vec::with_capacity(profiles.len());
+        for p in profiles {
+            let enc = self.encrypt_json(&ProfileSecretPayload {
+                raw_text: p.raw_text.clone(),
+                path_entries: p.path_entries.clone(),
+            })?;
+            prepared.push((p, enc));
+        }
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let mut imported = 0usize;
+        for (p, enc) in prepared {
+            let sql = if overwrite_existing_ids {
+                "INSERT OR REPLACE INTO profiles (id, name, note, revision, payload_enc, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            } else {
+                "INSERT OR IGNORE INTO profiles (id, name, note, revision, payload_enc, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+            };
+            let affected = tx
+                .execute(
+                    sql,
+                    params![
+                        p.id,
+                        p.name,
+                        p.note,
+                        p.revision,
+                        enc,
+                        p.created_at.to_rfc3339(),
+                        p.updated_at.to_rfc3339(),
+                    ],
+                )
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            imported += affected;
+        }
+        tx.commit()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(imported)
     }
 
     /// Save updated profile content (text and/or path_entries) in one SQLite transaction:
@@ -740,6 +857,7 @@ impl Storage {
 
     pub fn load_settings(&self) -> Result<AppSettings, EngineError> {
         let conn = self.conn.lock().unwrap();
+        Self::migrate_legacy_settings_if_unlocked(&conn, self.crypto.as_ref(), false)?;
         let blob: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT payload_enc FROM settings WHERE singleton = 1",
@@ -758,12 +876,622 @@ impl Storage {
         self.check_writable()?;
         let blob = self.encrypt_json(settings)?;
         let conn = self.conn.lock().unwrap();
+        Self::migrate_legacy_settings_if_unlocked(&conn, self.crypto.as_ref(), false)?;
         conn.execute(
             "INSERT OR REPLACE INTO settings (singleton, payload_enc) VALUES (1, ?1)",
             params![blob],
         )
         .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let max_entries = settings.normalized_audit_max_entries() as i64;
+        conn.execute(
+            "UPDATE env_audit_meta
+             SET enabled = ?1, sacl_offline = ?2, fold_self_check = ?3, max_entries = ?4
+             WHERE singleton = 1",
+            params![
+                if settings.env_audit_enabled { 1 } else { 0 },
+                if settings.env_audit_sacl_offline { 1 } else { 0 },
+                if settings.env_audit_fold_self_check { 1 } else { 0 },
+                max_entries,
+            ],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Self::prune_env_access_logs_conn(&conn, max_entries as usize, true)?;
         Ok(())
+    }
+
+    pub fn load_env_audit_meta(&self) -> Result<EnvAuditPersistedMeta, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        Self::load_env_audit_meta_conn(&conn)
+    }
+
+    fn load_env_audit_meta_conn(conn: &Connection) -> Result<EnvAuditPersistedMeta, EngineError> {
+        let row = conn
+            .query_row(
+                "SELECT enabled, sacl_offline, fold_self_check, max_entries,
+                        last_security_record_id, sacl_configured_by_app,
+                        prev_audit_registry_flags, prev_user_sacl_sddl, prev_system_sacl_sddl
+                 FROM env_audit_meta WHERE singleton = 1",
+                [],
+                |r| {
+                    Ok(EnvAuditPersistedMeta {
+                        enabled: r.get::<_, i64>(0)? != 0,
+                        sacl_offline: r.get::<_, i64>(1)? != 0,
+                        fold_self_check: r.get::<_, i64>(2)? != 0,
+                        max_entries: (r.get::<_, i64>(3)?.clamp(200, 50_000)) as usize,
+                        last_security_record_id: r.get::<_, i64>(4)?.max(0) as u64,
+                        sacl_configured_by_app: r.get::<_, i64>(5)? != 0,
+                        prev_audit_registry_flags: r.get::<_, Option<i64>>(6)?.map(|v| v as u32),
+                        prev_user_sacl_sddl: r.get::<_, Option<String>>(7)?,
+                        prev_system_sacl_sddl: r.get::<_, Option<String>>(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn update_env_audit_sacl_state(
+        &self,
+        configured_by_app: bool,
+        prev_audit_registry_flags: Option<u32>,
+        prev_user_sacl_sddl: Option<&str>,
+        prev_system_sacl_sddl: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE env_audit_meta
+             SET sacl_configured_by_app = ?1,
+                 prev_audit_registry_flags = ?2,
+                 prev_user_sacl_sddl = ?3,
+                 prev_system_sacl_sddl = ?4
+             WHERE singleton = 1",
+            params![
+                if configured_by_app { 1 } else { 0 },
+                prev_audit_registry_flags.map(|v| v as i64),
+                prev_user_sacl_sddl,
+                prev_system_sacl_sddl,
+            ],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn update_last_security_record_id(&self, record_id: u64) -> Result<(), EngineError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE env_audit_meta
+             SET last_security_record_id = MAX(last_security_record_id, ?1)
+             WHERE singleton = 1",
+            params![record_id as i64],
+        )
+        .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn record_env_access_logs(
+        &self,
+        entries: &[EnvAccessLogEntry],
+    ) -> Result<usize, EngineError> {
+        self.record_env_access_logs_with_wake_hint(entries)
+            .map(|(inserted, _)| inserted)
+    }
+
+    /// Batch-insert metadata-only environment read audit entries (works even while PQC crypto is locked).
+    /// Returns `(inserted_rows, should_wake_ui)` where `should_wake_ui` is also true when a live
+    /// `KernelEtw` event collided with a cross-process `SelfHook` row written moments earlier by `switchenv-cli`.
+    pub fn record_env_access_logs_with_wake_hint(
+        &self,
+        entries: &[EnvAccessLogEntry],
+    ) -> Result<(usize, bool), EngineError> {
+        if entries.is_empty() {
+            return Ok((0, false));
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let meta = Self::load_env_audit_meta_conn(&conn)?;
+        if !meta.enabled {
+            return Ok((0, false));
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let mut inserted = 0usize;
+        let mut cross_proc_self_seen = false;
+        let mut max_evt_id: Option<u64> = None;
+
+        let offline_json = serde_json::to_string(&EnvAccessCaptureChannel::OfflineSacl).unwrap();
+        let self_hook_json = serde_json::to_string(&EnvAccessCaptureChannel::SelfHook).unwrap();
+        let etw_json = serde_json::to_string(&EnvAccessCaptureChannel::KernelEtw).unwrap();
+
+        for e in entries {
+            if let Some(rec_id) = e.event_record_id {
+                max_evt_id = Some(max_evt_id.map_or(rec_id, |cur| cur.max(rec_id)));
+            }
+            let ts_ms = e.timestamp.timestamp_millis();
+            let scope_json = serde_json::to_string(&e.scope).unwrap();
+
+            if e.channel == EnvAccessCaptureChannel::OfflineSacl {
+                let already_live: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM env_access_logs
+                         WHERE ts_unix_ms BETWEEN ?1 AND ?2
+                           AND process_id = ?3
+                           AND scope = ?4
+                           AND channel != ?5
+                         LIMIT 1",
+                        params![
+                            ts_ms.saturating_sub(3_000),
+                            ts_ms.saturating_add(3_000),
+                            e.process_id as i64,
+                            scope_json,
+                            offline_json,
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| EngineError::Storage(err.to_string()))?;
+                if already_live.is_some() {
+                    continue;
+                }
+            } else if e.channel == EnvAccessCaptureChannel::KernelEtw {
+                // Remove any coarser `OfflineSacl` row synced before the ETW buffer flushed
+                let _ = tx.execute(
+                    "DELETE FROM env_access_logs
+                     WHERE ts_unix_ms BETWEEN ?1 AND ?2
+                       AND process_id = ?3
+                       AND scope = ?4
+                       AND channel = ?5",
+                    params![
+                        ts_ms.saturating_sub(3_000),
+                        ts_ms.saturating_add(3_000),
+                        e.process_id as i64,
+                        scope_json,
+                        offline_json,
+                    ],
+                );
+                let already_self: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM env_access_logs
+                         WHERE ts_unix_ms BETWEEN ?1 AND ?2
+                           AND process_id = ?3
+                           AND scope = ?4
+                           AND channel = ?5
+                         LIMIT 1",
+                        params![
+                            ts_ms.saturating_sub(1_500),
+                            ts_ms.saturating_add(1_500),
+                            e.process_id as i64,
+                            scope_json,
+                            self_hook_json,
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| EngineError::Storage(err.to_string()))?;
+                if already_self.is_some() {
+                    cross_proc_self_seen = true;
+                    continue;
+                }
+            } else if e.channel == EnvAccessCaptureChannel::SelfHook {
+                // Prefer rich `SelfHook` over coarser `KernelEtw` or `OfflineSacl` for the same PID & scope
+                let _ = tx.execute(
+                    "DELETE FROM env_access_logs
+                     WHERE ts_unix_ms BETWEEN ?1 AND ?2
+                       AND process_id = ?3
+                       AND scope = ?4
+                       AND (channel = ?5 OR channel = ?6)",
+                    params![
+                        ts_ms.saturating_sub(3_000),
+                        ts_ms.saturating_add(3_000),
+                        e.process_id as i64,
+                        scope_json,
+                        etw_json,
+                        offline_json,
+                    ],
+                );
+            }
+
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO env_access_logs (
+                         id, ts_unix_ms, timestamp, scope, origin, channel, access_kind,
+                         target_key, item_count, process_id, process_name, process_path,
+                         parent_pid, parent_name, hit, detail, is_background_check, event_record_id
+                     ) VALUES (
+                         ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                         ?8, ?9, ?10, ?11, ?12,
+                         ?13, ?14, ?15, ?16, ?17, ?18
+                     )",
+                    params![
+                        e.id,
+                        ts_ms,
+                        e.timestamp.to_rfc3339(),
+                        scope_json,
+                        serde_json::to_string(&e.origin).unwrap(),
+                        serde_json::to_string(&e.channel).unwrap(),
+                        serde_json::to_string(&e.access_kind).unwrap(),
+                        e.target_key,
+                        e.item_count as i64,
+                        e.process_id as i64,
+                        e.process_name,
+                        e.process_path,
+                        e.parent_pid.map(|p| p as i64),
+                        e.parent_name,
+                        if e.hit { 1 } else { 0 },
+                        e.detail,
+                        if e.is_background_check { 1 } else { 0 },
+                        e.event_record_id.map(|r| r as i64),
+                    ],
+                )
+                .map_err(|err| EngineError::Storage(err.to_string()))?;
+            inserted += changed;
+        }
+
+        if let Some(rec_id) = max_evt_id {
+            tx.execute(
+                "UPDATE env_audit_meta
+                 SET last_security_record_id = MAX(last_security_record_id, ?1)
+                 WHERE singleton = 1",
+                params![rec_id as i64],
+            )
+            .map_err(|err| EngineError::Storage(err.to_string()))?;
+        }
+
+        tx.commit()
+            .map_err(|err| EngineError::Storage(err.to_string()))?;
+
+        if inserted > 0 {
+            Self::prune_env_access_logs_conn(&conn, meta.max_entries, false)?;
+        }
+        Ok((inserted, inserted > 0 || cross_proc_self_seen))
+    }
+
+    fn prune_env_access_logs_conn(
+        conn: &Connection,
+        max_entries: usize,
+        force: bool,
+    ) -> Result<(), EngineError> {
+        let cap = max_entries.clamp(200, 50_000);
+        let slack = if force { 0 } else { 64 };
+        let cutoff_seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM env_access_logs ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                params![(cap + slack) as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+
+        if cutoff_seq.is_some() {
+            let exact_cutoff: Option<i64> = conn
+                .query_row(
+                    "SELECT seq FROM env_access_logs ORDER BY seq DESC LIMIT 1 OFFSET ?1",
+                    params![cap as i64],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(seq_limit) = exact_cutoff {
+                conn.execute(
+                    "DELETE FROM env_access_logs WHERE seq <= ?1",
+                    params![seq_limit],
+                )
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_env_access_logs(
+        &self,
+        limit: usize,
+        include_background_checks: bool,
+    ) -> Result<Vec<EnvAccessLogEntry>, EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_background_checks {
+            "SELECT id, timestamp, scope, origin, channel, access_kind, target_key,
+                    item_count, process_id, process_name, process_path, parent_pid,
+                    parent_name, hit, detail, is_background_check, event_record_id
+             FROM env_access_logs
+             ORDER BY ts_unix_ms DESC, seq DESC
+             LIMIT ?1"
+        } else {
+            "SELECT id, timestamp, scope, origin, channel, access_kind, target_key,
+                    item_count, process_id, process_name, process_path, parent_pid,
+                    parent_name, hit, detail, is_background_check, event_record_id
+             FROM env_access_logs
+             WHERE is_background_check = 0
+             ORDER BY ts_unix_ms DESC, seq DESC
+             LIMIT ?1"
+        };
+        let mut stmt = conn
+            .prepare(sql)
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, i64>(15)?,
+                    r.get::<_, Option<i64>>(16)?,
+                ))
+            })
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let (
+                id,
+                ts,
+                scope_s,
+                origin_s,
+                chan_s,
+                kind_s,
+                target_key,
+                item_count,
+                pid,
+                pname,
+                ppath,
+                ppid,
+                pparent_name,
+                hit,
+                detail,
+                bg_chk,
+                evt_rec,
+            ) = row.map_err(|e| EngineError::Storage(e.to_string()))?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let scope: EnvScope = serde_json::from_str(&scope_s).unwrap_or(EnvScope::User);
+            let origin: EnvAccessOrigin =
+                serde_json::from_str(&origin_s).unwrap_or(EnvAccessOrigin::External);
+            let channel: EnvAccessCaptureChannel =
+                serde_json::from_str(&chan_s).unwrap_or(EnvAccessCaptureChannel::KernelEtw);
+            let access_kind: EnvAccessKind =
+                serde_json::from_str(&kind_s).unwrap_or(EnvAccessKind::SingleKey);
+            list.push(EnvAccessLogEntry {
+                id,
+                timestamp,
+                scope,
+                origin,
+                channel,
+                access_kind,
+                target_key,
+                item_count: item_count.max(1) as u32,
+                process_id: pid.max(0) as u32,
+                process_name: pname,
+                process_path: ppath,
+                parent_pid: ppid.map(|p| p.max(0) as u32),
+                parent_name: pparent_name,
+                hit: hit != 0,
+                detail,
+                is_background_check: bg_chk != 0,
+                event_record_id: evt_rec.map(|v| v.max(0) as u64),
+            });
+        }
+        Ok(list)
+    }
+
+    pub fn count_env_access_logs(
+        &self,
+        include_background_checks: bool,
+    ) -> Result<(usize, usize), EngineError> {
+        let conn = self.conn.lock().unwrap();
+        let ext_json = serde_json::to_string(&EnvAccessOrigin::External).unwrap();
+        let sql = if include_background_checks {
+            "SELECT
+                COALESCE(SUM(CASE WHEN origin = ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN origin != ?1 THEN 1 ELSE 0 END), 0)
+             FROM env_access_logs"
+        } else {
+            "SELECT
+                COALESCE(SUM(CASE WHEN origin = ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN origin != ?1 THEN 1 ELSE 0 END), 0)
+             FROM env_access_logs
+             WHERE is_background_check = 0"
+        };
+        let (ext, self_cnt): (i64, i64) = conn
+            .query_row(sql, params![ext_json], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok((ext.max(0) as usize, self_cnt.max(0) as usize))
+    }
+
+    pub fn clear_env_access_logs(&self) -> Result<(), EngineError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM env_access_logs", [])
+            .map_err(|e| EngineError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Reconcile existing database rows after importing a new master keypair from another PC:
+    /// - Rows that decrypt cleanly under the newly unlocked keypair are 100% preserved (e.g. copied DB).
+    /// - Residual rows encrypted under a previous local keypair are removed in one transaction
+    ///   (detaching `history.backup_id` foreign keys before deleting undecryptable `backups`, and
+    ///   re-encrypting `fallback_settings` if `settings` belonged to the old keypair) without
+    ///   triggering `mark_decrypt_error`, then clearing `read_only_error`.
+    pub fn reconcile_after_key_import(
+        &self,
+        fallback_settings: Option<&AppSettings>,
+    ) -> Result<usize, EngineError> {
+        // Ensure crypto provider is currently unlocked before probing rows.
+        let _ = self
+            .crypto
+            .encrypt(b"")
+            .map_err(|e| EngineError::Storage(format!("密钥未解锁，无法对账数据库：{}", e)))?;
+
+        let fallback_settings_blob = match fallback_settings {
+            Some(s) => Some(self.encrypt_json(s)?),
+            None => None,
+        };
+
+        let cleaned = {
+            let mut conn = self.conn.lock().unwrap();
+            Self::migrate_legacy_settings_if_unlocked(&conn, self.crypto.as_ref(), false)?;
+
+            let tx = conn
+                .transaction()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            let mut removed = 0usize;
+
+            // 1. confirmations
+            let bad_confirmations: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT profile_id, payload_enc FROM confirmations")
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let mut bad = Vec::new();
+                for row in rows {
+                    let (pid, blob) = row.map_err(|e| EngineError::Storage(e.to_string()))?;
+                    if self.crypto.decrypt(&blob).is_err() {
+                        bad.push(pid);
+                    }
+                }
+                bad
+            };
+            for pid in &bad_confirmations {
+                removed += tx
+                    .execute("DELETE FROM confirmations WHERE profile_id = ?1", params![pid])
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+            }
+
+            // 2. profiles
+            let bad_profiles: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, payload_enc FROM profiles")
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let mut bad = Vec::new();
+                for row in rows {
+                    let (id, blob) = row.map_err(|e| EngineError::Storage(e.to_string()))?;
+                    if self.crypto.decrypt(&blob).is_err() {
+                        bad.push(id);
+                    }
+                }
+                bad
+            };
+            for id in &bad_profiles {
+                let _ = tx
+                    .execute("DELETE FROM confirmations WHERE profile_id = ?1", params![id])
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                removed += tx
+                    .execute("DELETE FROM profiles WHERE id = ?1", params![id])
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+            }
+
+            // 3. applied_state
+            let applied_blob: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_enc FROM applied_state WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(blob) = applied_blob {
+                if self.crypto.decrypt(&blob).is_err() {
+                    removed += tx
+                        .execute("DELETE FROM applied_state WHERE singleton = 1", [])
+                        .map_err(|e| EngineError::Storage(e.to_string()))?;
+                }
+            }
+
+            // 4. pending_recovery
+            let pending_blob: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_enc FROM pending_recovery WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(blob) = pending_blob {
+                if self.crypto.decrypt(&blob).is_err() {
+                    removed += tx
+                        .execute("DELETE FROM pending_recovery WHERE singleton = 1", [])
+                        .map_err(|e| EngineError::Storage(e.to_string()))?;
+                }
+            }
+
+            // 5. backups (detach history foreign key before deleting backup rows)
+            let bad_backups: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT id, payload_enc FROM backups")
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+                let mut bad = Vec::new();
+                for row in rows {
+                    let (bid, blob) = row.map_err(|e| EngineError::Storage(e.to_string()))?;
+                    if self.crypto.decrypt(&blob).is_err() {
+                        bad.push(bid);
+                    }
+                }
+                bad
+            };
+            for bid in &bad_backups {
+                tx.execute(
+                    "UPDATE history SET backup_id = NULL, backup_kind = NULL WHERE backup_id = ?1",
+                    params![bid],
+                )
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+                removed += tx
+                    .execute("DELETE FROM backups WHERE id = ?1", params![bid])
+                    .map_err(|e| EngineError::Storage(e.to_string()))?;
+            }
+
+            // 6. settings
+            let settings_blob: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT payload_enc FROM settings WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            if let Some(blob) = settings_blob {
+                if self.crypto.decrypt(&blob).is_err() {
+                    removed += 1;
+                    match fallback_settings_blob {
+                        Some(ref fb) => {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO settings (singleton, payload_enc) VALUES (1, ?1)",
+                                params![fb],
+                            )
+                            .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM settings WHERE singleton = 1", [])
+                                .map_err(|e| EngineError::Storage(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| EngineError::Storage(e.to_string()))?;
+            removed
+        };
+
+        self.clear_read_only_error();
+        Ok(cleaned)
     }
 }
 
@@ -968,5 +1696,299 @@ impl StateStore for Storage {
         tx.commit()
             .map_err(|e| EngineError::Storage(e.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::{AppearanceSetting, BaselineValue, CloseBehavior};
+    use crate::i18n::Language;
+    use crate::storage::key_guard::LockableCrypto;
+    use crate::storage::pqc::PqcEnvelopeCrypto;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn locked_open_with_legacy_plaintext_settings_defers_migration_until_unlocked() {
+        let db_path = std::env::temp_dir().join(format!("switchenv_legacy_set_{}.db", Uuid::new_v4()));
+        let expected_settings = AppSettings {
+            appearance: AppearanceSetting::Dark,
+            close_behavior: CloseBehavior::Exit,
+            language: Some(Language::En),
+            run_as_admin: true,
+            launch_at_startup: true,
+            cli_enabled: true,
+            ..AppSettings::default()
+        };
+
+        // Create a pre-encryption SQLite DB containing legacy `settings(singleton, json)`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE settings (
+                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                     json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            let raw_json = serde_json::to_string(&expected_settings).unwrap();
+            conn.execute(
+                "INSERT INTO settings (singleton, json) VALUES (1, ?1)",
+                params![raw_json],
+            )
+            .unwrap();
+        }
+
+        // 1. Open `Storage` while `LockableCrypto` is LOCKED -> must NOT fail or drop the table!
+        let lockable = Arc::new(LockableCrypto::new_locked());
+        let storage = Storage::open_path(&db_path, lockable.clone()).unwrap();
+        assert!(storage.read_only_error().is_none());
+
+        // Calling `load_settings()` while still locked fails cleanly without poisoning `read_only_error`.
+        assert!(storage.load_settings().is_err());
+        assert!(storage.read_only_error().is_none());
+
+        // 2. Unlock `LockableCrypto` -> `load_settings()` lazily migrates `settings(singleton, json)`
+        //    to encrypted `payload_enc` and preserves every setting value!
+        let pqc = Arc::new(PqcEnvelopeCrypto::generate_ephemeral().unwrap());
+        lockable.unlock(pqc);
+
+        let loaded = storage.load_settings().unwrap();
+        assert_eq!(loaded, expected_settings);
+        assert!(storage.read_only_error().is_none());
+
+        // Subsequent `save_settings` and reload work seamlessly on the migrated `payload_enc` table.
+        let mut updated = loaded.clone();
+        updated.run_as_admin = false;
+        storage.save_settings(&updated).unwrap();
+        assert_eq!(storage.load_settings().unwrap(), updated);
+
+        drop(storage);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn reconcile_after_key_import_purges_old_key_rows_preserves_new_key_rows_and_respects_fk() {
+        let key_b = Arc::new(PqcEnvelopeCrypto::generate_ephemeral().unwrap());
+        let key_a = Arc::new(PqcEnvelopeCrypto::generate_ephemeral().unwrap());
+        let lockable = Arc::new(LockableCrypto::new_unlocked(key_b));
+        let storage = Storage::open_in_memory(lockable.clone()).unwrap();
+
+        // Target PC B initially has seeded profiles, settings, and a manual backup+history row encrypted with `Key_B`.
+        let old_prof = storage
+            .create_profile("OldLocalProfile", "Encrypted with Key_B", "FOO=old", vec![])
+            .unwrap();
+        let old_settings = AppSettings {
+            appearance: AppearanceSetting::Light,
+            close_behavior: CloseBehavior::Tray,
+            language: Some(Language::ZhCn),
+            run_as_admin: false,
+            launch_at_startup: false,
+            cli_enabled: true,
+            ..AppSettings::default()
+        };
+        storage.save_settings(&old_settings).unwrap();
+        let mut snap_vals = BTreeMap::new();
+        snap_vals.insert("FOO".to_string(), BaselineValue::Missing);
+        let history_entry = storage
+            .save_manual_backup(&BackupPayload::UserEnvSnapshot {
+                description: "Old backup".to_string(),
+                values: snap_vals,
+                applied_profile_id: Some(old_prof.id.clone()),
+            })
+            .unwrap();
+        assert!(history_entry.backup_id.is_some());
+
+        // Now user imports `Key_A` from PC A (plus a profile snapshot from PC A).
+        lockable.unlock(key_a.clone());
+
+        // Reconcile removes undecryptable `Key_B` rows (detaching `history.backup_id` FK cleanly)
+        // and re-encrypts `fallback_settings` under `Key_A`, leaving `read_only_error` None!
+        let cleaned = storage
+            .reconcile_after_key_import(Some(&old_settings))
+            .unwrap();
+        assert_eq!(cleaned, 3); // 1 profile + 1 backup + 1 settings row
+        assert!(storage.read_only_error().is_none());
+        assert!(storage.list_profiles().unwrap().is_empty());
+        assert_eq!(storage.load_settings().unwrap(), old_settings);
+
+        // History entry itself is preserved with `backup_id` detached (`None`)!
+        let hist = storage.list_history(10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert!(hist[0].backup_id.is_none());
+
+        // Import PC A's profile snapshot under `Key_A` -> 100% readable, and a second reconcile removes 0 rows!
+        let imported_prof = Profile {
+            id: Uuid::new_v4().to_string(),
+            name: "ImportedFromPcA".to_string(),
+            note: "Encrypted under Key_A".to_string(),
+            revision: 3,
+            raw_text: "API_KEY=from_pc_a".to_string(),
+            path_entries: vec![r"C:\PcA\bin".to_string()],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        storage
+            .import_profiles_snapshot(std::slice::from_ref(&imported_prof), true)
+            .unwrap();
+        assert_eq!(storage.reconcile_after_key_import(None).unwrap(), 0);
+        assert_eq!(storage.list_profiles().unwrap(), vec![imported_prof]);
+        assert!(storage.read_only_error().is_none());
+    }
+
+    #[test]
+    fn env_access_logs_locked_write_cross_channel_dedup_and_pruning() {
+        let lockable = Arc::new(LockableCrypto::new_locked());
+        let storage = Storage::open_in_memory(lockable.clone()).unwrap();
+
+        let now = Utc::now();
+        // 1. Even while PQC crypto is LOCKED, external live ETW audit entries persist cleanly
+        let etw_entry = EnvAccessLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now,
+            scope: EnvScope::User,
+            origin: EnvAccessOrigin::External,
+            channel: EnvAccessCaptureChannel::KernelEtw,
+            access_kind: EnvAccessKind::SingleKey,
+            target_key: "OPENAI_API_KEY".to_string(),
+            item_count: 1,
+            process_id: 4242,
+            process_name: "python.exe".to_string(),
+            process_path: r"C:\Python312\python.exe".to_string(),
+            parent_pid: Some(1100),
+            parent_name: Some("cmd.exe".to_string()),
+            hit: true,
+            detail: "STATUS_SUCCESS 0x0".to_string(),
+            is_background_check: false,
+            event_record_id: None,
+        };
+        assert_eq!(
+            storage
+                .record_env_access_logs(std::slice::from_ref(&etw_entry))
+                .unwrap(),
+            1
+        );
+        assert!(storage.read_only_error().is_none());
+
+        // 2. Duplicate offline SACL 4663 event within +/- 3s for same (pid, scope) is suppressed,
+        //    while `last_security_record_id` cursor still advances!
+        let dup_sacl = EnvAccessLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now + chrono::Duration::milliseconds(400),
+            scope: EnvScope::User,
+            origin: EnvAccessOrigin::External,
+            channel: EnvAccessCaptureChannel::OfflineSacl,
+            access_kind: EnvAccessKind::RegistryAudit,
+            target_key: "*".to_string(),
+            item_count: 1,
+            process_id: 4242,
+            process_name: "python.exe".to_string(),
+            process_path: r"C:\Python312\python.exe".to_string(),
+            parent_pid: None,
+            parent_name: None,
+            hit: true,
+            detail: "Event 4663".to_string(),
+            is_background_check: false,
+            event_record_id: Some(77001),
+        };
+        assert_eq!(storage.record_env_access_logs(&[dup_sacl]).unwrap(), 0);
+        assert_eq!(
+            storage.load_env_audit_meta().unwrap().last_security_record_id,
+            77001
+        );
+
+        // 3. Genuine offline SACL 4663 event (no live ETW counterpart) is recorded once and idempotent on record_id
+        let genuine_offline = EnvAccessLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now - chrono::Duration::seconds(30),
+            scope: EnvScope::System,
+            origin: EnvAccessOrigin::External,
+            channel: EnvAccessCaptureChannel::OfflineSacl,
+            access_kind: EnvAccessKind::RegistryAudit,
+            target_key: "*".to_string(),
+            item_count: 1,
+            process_id: 8899,
+            process_name: "reg.exe".to_string(),
+            process_path: r"C:\Windows\System32\reg.exe".to_string(),
+            parent_pid: None,
+            parent_name: None,
+            hit: true,
+            detail: "Event 4663".to_string(),
+            is_background_check: false,
+            event_record_id: Some(77002),
+        };
+        assert_eq!(
+            storage
+                .record_env_access_logs(std::slice::from_ref(&genuine_offline))
+                .unwrap(),
+            1
+        );
+        let mut retry_same_rec = genuine_offline.clone();
+        retry_same_rec.id = Uuid::new_v4().to_string();
+        assert_eq!(storage.record_env_access_logs(&[retry_same_rec]).unwrap(), 0);
+
+        // 4. Background routine check can be filtered out by `include_background_checks = false`
+        let bg_self = EnvAccessLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: now + chrono::Duration::seconds(1),
+            scope: EnvScope::User,
+            origin: EnvAccessOrigin::SelfGui,
+            channel: EnvAccessCaptureChannel::SelfHook,
+            access_kind: EnvAccessKind::SingleKey,
+            target_key: "API_URL".to_string(),
+            item_count: 1,
+            process_id: 1000,
+            process_name: "switchenv.exe".to_string(),
+            process_path: r"D:\switchenv.exe".to_string(),
+            parent_pid: None,
+            parent_name: None,
+            hit: true,
+            detail: "Routine Conflict Check".to_string(),
+            is_background_check: true,
+            event_record_id: None,
+        };
+        assert_eq!(storage.record_env_access_logs(&[bg_self]).unwrap(), 1);
+
+        let visible_folded = storage.list_env_access_logs(100, false).unwrap();
+        assert_eq!(visible_folded.len(), 2);
+        assert_eq!(visible_folded[0].target_key, "OPENAI_API_KEY");
+        let visible_all = storage.list_env_access_logs(100, true).unwrap();
+        assert_eq!(visible_all.len(), 3);
+        assert_eq!(storage.count_env_access_logs(false).unwrap(), (2, 0));
+        assert_eq!(storage.count_env_access_logs(true).unwrap(), (2, 1));
+
+        // 5. Unlock and set max_entries = 200 (clamped minimum), insert 280 rows -> auto-prunes to <= 264 / 200
+        let pqc = Arc::new(PqcEnvelopeCrypto::generate_ephemeral().unwrap());
+        lockable.unlock(pqc);
+        let mut settings = AppSettings::default();
+        settings.env_audit_max_entries = 200;
+        storage.save_settings(&settings).unwrap();
+
+        let mut batch = Vec::new();
+        for i in 0..280 {
+            batch.push(EnvAccessLogEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: now + chrono::Duration::seconds(10 + i),
+                scope: EnvScope::User,
+                origin: EnvAccessOrigin::External,
+                channel: EnvAccessCaptureChannel::KernelEtw,
+                access_kind: EnvAccessKind::SingleKey,
+                target_key: format!("KEY_{}", i),
+                item_count: 1,
+                process_id: 5000 + (i as u32),
+                process_name: "probe.exe".to_string(),
+                process_path: r"C:\probe.exe".to_string(),
+                parent_pid: None,
+                parent_name: None,
+                hit: true,
+                detail: "0x0".to_string(),
+                is_background_check: false,
+                event_record_id: None,
+            });
+        }
+        storage.record_env_access_logs(&batch).unwrap();
+        let after_prune = storage.list_env_access_logs(1000, true).unwrap();
+        assert_eq!(after_prune.len(), 200);
+        assert_eq!(after_prune[0].target_key, "KEY_279");
     }
 }

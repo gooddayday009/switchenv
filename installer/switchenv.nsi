@@ -5,7 +5,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 
 !define APP_NAME "SwitchEnv"
-!define APP_VERSION "0.2.1"
+!define APP_VERSION "0.2.2"
 !define APP_PUBLISHER "SwitchEnv"
 !define APP_EXE "switchenv.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -43,9 +43,13 @@ Section "主程序" SecMain
   nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
   Pop $0
   Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM switchenv-cli.exe'
+  Pop $0
+  Pop $1
 
   SetOutPath "$INSTDIR"
   File "..\target\release\${APP_EXE}"
+  File "..\target\release\switchenv-cli.exe"
 
   ; Write Uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -73,8 +77,12 @@ Section "Uninstall"
   nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
   Pop $0
   Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM switchenv-cli.exe'
+  Pop $0
+  Pop $1
 
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\switchenv-cli.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

@@ -1,3 +1,8 @@
+pub mod audit;
+#[cfg(windows)]
+pub mod env_monitor;
+#[cfg(windows)]
+pub mod usb;
 #[cfg(windows)]
 pub mod windows;
 

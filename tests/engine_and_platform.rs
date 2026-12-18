@@ -622,3 +622,198 @@ fn windows_pqc_dpapi_and_isolated_registry_and_50_var_benchmark() {
         let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()));
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_live_kernel_etw_captures_external_process_system_and_user_env_reads() {
+    use std::process::Command;
+    use std::time::Duration;
+    use switchenv::core::model::{AppSettings, EnvAccessCaptureChannel, EnvAccessOrigin, EnvScope};
+    use switchenv::platform::env_monitor::EnvAuditMonitor;
+    use switchenv::platform::windows::is_process_elevated;
+
+    if !is_process_elevated() {
+        // Live Kernel-Registry ETW requires Administrator privileges; skip gracefully if non-elevated.
+        return;
+    }
+
+    let storage = Arc::new(Storage::open_in_memory(Arc::new(PassthroughCrypto)).unwrap());
+    // Enable live ETW only (`env_audit_sacl_offline = false`) so running `cargo test`
+    // leaves zero persistent SACL or system audit policy changes on the developer's machine!
+    let mut settings = AppSettings::default();
+    settings.env_audit_enabled = true;
+    settings.env_audit_sacl_offline = false;
+    storage.save_settings(&settings).unwrap();
+
+    let mut monitor = EnvAuditMonitor::new();
+    monitor.reconfigure(storage.clone(), None);
+
+    // Wait up to 2 seconds for the live ETW consumer thread to report `etw_running == true`
+    let wait_start = Instant::now();
+    while !monitor.status_snapshot().etw_running && wait_start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        monitor.status_snapshot().etw_running,
+        "Live Kernel ETW failed to start: {:?}",
+        monitor.status_snapshot().etw_error
+    );
+
+    // Spawn real external `reg.exe` child processes querying User Env and System Env!
+    let user_probe_key = "SWITCHENV_ETW_EXTERNAL_PROBE_KEY";
+    let _ = Command::new("reg.exe")
+        .args(["query", r"HKCU\Environment", "/v", user_probe_key])
+        .output();
+
+    let _ = Command::new("reg.exe")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "/v",
+            "Path",
+        ])
+        .output();
+
+    // Poll SQLite (within 4 seconds, accommodating 1s ETW buffer flush + 240ms burst aggregation)
+    let poll_start = Instant::now();
+    let mut captured_user = false;
+    let mut captured_sys = false;
+    while poll_start.elapsed() < Duration::from_secs(4) {
+        let logs = storage.list_env_access_logs(200, true).unwrap();
+        captured_user = logs.iter().any(|e| {
+            e.origin == EnvAccessOrigin::External
+                && e.channel == EnvAccessCaptureChannel::KernelEtw
+                && e.scope == EnvScope::User
+                && e.process_name.eq_ignore_ascii_case("reg.exe")
+                && e.target_key.eq_ignore_ascii_case(user_probe_key)
+        });
+        captured_sys = logs.iter().any(|e| {
+            e.origin == EnvAccessOrigin::External
+                && e.channel == EnvAccessCaptureChannel::KernelEtw
+                && e.scope == EnvScope::System
+                && e.process_name.eq_ignore_ascii_case("reg.exe")
+                && e.target_key.eq_ignore_ascii_case("Path")
+        });
+        if captured_user && captured_sys {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    monitor.stop();
+
+    // Verify rapid consecutive reconfigure -> stop transitions never race or deadlock
+    for _ in 0..3 {
+        monitor.reconfigure(storage.clone(), None);
+        monitor.stop();
+    }
+
+    assert!(
+        captured_user,
+        "Expected live Kernel ETW to capture external reg.exe querying User Env key {}",
+        user_probe_key
+    );
+    assert!(
+        captured_sys,
+        "Expected live Kernel ETW to capture external reg.exe querying System Env key Path"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn worker_auto_locks_master_password_on_windows_session_change() {
+    use switchenv::platform::usb::{load_volatile_session_key, DEFAULT_VOLATILE_SESSION_SLOT};
+    use switchenv::platform::windows::DpapiCrypto;
+    use switchenv::storage::key_guard::{unlock_or_create_dpapi, LockableCrypto};
+    use switchenv::worker::{WorkerCommand, WorkerEvent, WorkerHandle};
+    use uuid::Uuid;
+
+    let temp_dir = std::env::temp_dir().join(format!("switchenv_autolock_test_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let key_path = temp_dir.join("pqc_master.key");
+    let db_path = temp_dir.join("switchenv.db");
+
+    let dpapi: Arc<dyn CryptoProvider> = Arc::new(DpapiCrypto);
+    let initial_pqc = unlock_or_create_dpapi(&key_path, dpapi.clone()).unwrap();
+    let lockable = Arc::new(LockableCrypto::new_unlocked(Arc::new(initial_pqc)));
+    let storage = Arc::new(Storage::open_path(&db_path, lockable.clone()).unwrap());
+    let env = Arc::new(MockEnvStore::new());
+    let inspector = Arc::new(MockPathInspector);
+
+    let worker = WorkerHandle::spawn(
+        storage,
+        env,
+        inspector,
+        key_path,
+        dpapi,
+        lockable.clone(),
+    );
+
+    // 1. In default DPAPI mode, AutoLockOnSessionChange must NOT lock LockableCrypto
+    worker.send(WorkerCommand::AutoLockOnSessionChange);
+    worker.send(WorkerCommand::RefreshStatus);
+    let ev = worker
+        .rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("RefreshStatus after DPAPI AutoLockOnSessionChange");
+    match ev {
+        WorkerEvent::StateUpdated { snapshot, .. } => {
+            assert!(!snapshot.is_locked, "DPAPI mode must remain unlocked");
+        }
+        other => panic!("unexpected event in DPAPI mode: {:?}", other),
+    }
+
+    // 2. Switch to Master Password mode -> unlocked & volatile session key cached
+    worker.send(WorkerCommand::SwitchToMasterPasswordMode {
+        password: "TestMasterPwd#2026".to_string(),
+        hint: Some("dev".to_string()),
+    });
+    let mut configured = false;
+    for _ in 0..2 {
+        match worker
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("SwitchToMasterPasswordMode event")
+        {
+            WorkerEvent::MasterPasswordConfigured => configured = true,
+            WorkerEvent::StateUpdated { snapshot, .. } => {
+                assert!(!snapshot.is_locked);
+            }
+            other => panic!("unexpected event configuring master password: {:?}", other),
+        }
+    }
+    assert!(configured);
+    assert!(!lockable.is_locked());
+    assert!(load_volatile_session_key(DEFAULT_VOLATILE_SESSION_SLOT).is_some());
+
+    // 3. Simulate Windows session lock / sleep / user-switch / sign-out -> immediate memory & volatile cache lock!
+    worker.send(WorkerCommand::AutoLockOnSessionChange);
+    match worker
+        .rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("AutoLockOnSessionChange StateUpdated")
+    {
+        WorkerEvent::StateUpdated {
+            snapshot, notice, ..
+        } => {
+            assert!(snapshot.is_locked, "Snapshot must transition to locked");
+            assert!(
+                snapshot.profiles.is_empty(),
+                "Locked snapshot must not expose plaintext profiles"
+            );
+            assert!(notice.is_some());
+        }
+        other => panic!("expected StateUpdated(locked), got: {:?}", other),
+    }
+    assert!(
+        lockable.is_locked(),
+        "LockableCrypto must zeroize in-memory private key immediately"
+    );
+    assert!(
+        load_volatile_session_key(DEFAULT_VOLATILE_SESSION_SLOT).is_none(),
+        "VolatileSession registry key must be cleared immediately"
+    );
+
+    drop(worker);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

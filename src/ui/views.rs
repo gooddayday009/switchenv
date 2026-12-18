@@ -1,16 +1,22 @@
 use crate::core::model::{
     normalize_key, AppearanceSetting, BackupPayload, BaselineValue, CloseBehavior, DiffCategory,
-    EnvScope, HistoryActionKind, RegType, VarAction,
+    EnvAccessKind, EnvAccessOrigin, EnvScope, HistoryActionKind, RegType, VarAction,
 };
 use crate::core::parser::parse_profile_text_with_path;
 use crate::core::path::{split_path_raw, PathEntryStatus};
 use crate::core::transfer::ExportFormat;
 use crate::i18n::{is_en, set_language, tr, Language};
+use crate::platform::usb::UsbProvisionStrategy;
+use crate::storage::key_guard::{format_usb_key_id, KeyProtectionMode};
 use crate::ui::{
-    DirectEnvFormState, EditorMode, EnvTabMode, ImportTargetMode, PathEditMode, SwitchEnvApp,
-    ValueDetailOrigin, ValueDetailState, VarFormState, VarOp, WorkspaceView,
+    DirectEnvFormState, EditorMode, EnvAuditOriginFilter, EnvAuditScopeFilter, EnvTabMode,
+    ImportTargetMode, KeyExportTarget, KeyImportSecurityChoice, KeyImportSource, KeyTransferTab,
+    PathEditMode, RecoveryPostAction, SwitchEnvApp, ValueDetailOrigin, ValueDetailState,
+    VarFormState, VarOp, WorkspaceView,
 };
-use crate::worker::{RestorePreviewData, WorkerCommand};
+use crate::worker::{
+    ImportTargetSecurityMode, RestorePreviewData, WorkerCommand, MIN_MASTER_PASSWORD_CHARS,
+};
 use cpui::{FileDialog, IconName, Ui};
 use std::collections::HashSet;
 
@@ -453,10 +459,11 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
         }
         EditorMode::Text => {
             ui.text(tr(
-                "每行输入 KEY=VALUE、unset KEY 或 PATH=目录1;目录2（前置到用户 Path），以 # 开头为注释",
-                "One entry per line: KEY=VALUE, unset KEY, or PATH=dir1;dir2 (prepended to user Path). Lines starting with # are comments.",
+                "每行输入 KEY=VALUE（兼容空格/冒号分隔、引号、export/set/$env: 前缀，空值 KEY= 自动转为 unset KEY）、unset KEY 或 PATH=目录1;目录2（前置到用户 Path），保存时自动格式化，# 开头为注释",
+                "One entry per line: KEY=VALUE (supports space/colon separators, quotes, export/set/$env: prefixes; empty KEY= converts to unset KEY), unset KEY, or PATH=dir1;dir2 (prepended to user Path). Auto-formatted on save; # starts a comment.",
             ))
-            .muted();
+            .muted()
+            .w_fill();
             let resp = ui
                 .textarea(&mut app.text_draft)
                 .multiline(10)
@@ -468,11 +475,31 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
             if let Some(ref err) = app.text_error {
                 ui.alert(err).danger();
             }
-            ui.row().w_fill().center().gap(8).children(|ui| {
-                if ui.button(tr("# 切换注释", "# Toggle Comment")).small().clicked() {
+            let show_kbd = win_w >= 960.0 || (compact && !very_narrow);
+            let render_edit_tools = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
+                if ui
+                    .button(tr("# 切换注释", "# Toggle Comment"))
+                    .small()
+                    .tooltip(tr("切换注释 (Ctrl+/)", "Toggle Comment (Ctrl+/)"))
+                    .clicked()
+                {
                     app.toggle_text_comments();
                 }
-                ui.kbd("Ctrl+/");
+                if show_kbd {
+                    ui.kbd("Ctrl+/");
+                }
+                if ui
+                    .button(tr("格式化", "Format"))
+                    .small()
+                    .tooltip(tr("格式化 (Shift+Alt+F)", "Format (Shift+Alt+F)"))
+                    .disabled(app.text_draft.trim().is_empty())
+                    .clicked()
+                {
+                    app.format_text_draft();
+                }
+                if show_kbd {
+                    ui.kbd("Shift+Alt+F");
+                }
                 if ui
                     .button(tr("撤销", "Undo"))
                     .icon(IconName::Undo)
@@ -497,13 +524,16 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 {
                     app.redo_text_draft();
                 }
-                if dirty {
-                    ui.text(tr("有未保存的改动", "Unsaved changes")).muted();
-                } else if let Some(ref st) = app.text_status {
+            };
+            let render_status_and_save = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
+                let dirty_now = app.is_selected_dirty();
+                if let Some(ref st) = app.text_status {
                     ui.text(st).muted();
+                } else if dirty_now {
+                    ui.text(tr("有未保存的改动", "Unsaved changes")).muted();
                 }
                 ui.spacer();
-                if dirty {
+                if dirty_now {
                     if ui.button(tr("放弃改动", "Discard")).small().ghost().clicked() {
                         app.discard_selected_draft();
                     }
@@ -512,12 +542,27 @@ pub fn render_profile_editor(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                     .button(tr("保存文本", "Save Text"))
                     .primary()
                     .small()
-                    .disabled(!dirty)
+                    .disabled(!dirty_now)
                     .clicked()
                 {
                     app.save_text_draft();
                 }
-            });
+            };
+            if compact {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().center().gap(8).children(|ui| {
+                        render_edit_tools(app, ui);
+                    });
+                    ui.row().w_fill().center().gap(8).children(|ui| {
+                        render_status_and_save(app, ui);
+                    });
+                });
+            } else {
+                ui.row().w_fill().center().gap(8).children(|ui| {
+                    render_edit_tools(app, ui);
+                    render_status_and_save(app, ui);
+                });
+            }
         }
     }
 
@@ -2268,6 +2313,669 @@ pub fn render_current_env(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
 }
 
 // ============================================================================
+// 5b. Env Read Audit Panel (Live Kernel ETW + Registry SACL 4663 + In-App Hook)
+// ============================================================================
+
+pub fn render_env_audit(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let win_w = ui.window_size().0;
+    let compact = win_w < 820.0;
+
+    // Header + action buttons
+    ui.row().w_fill().center().gap(8).children(|ui| {
+        ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+            ui.heading(tr("Env被读审计", "Env Read Audit"));
+            ui.text(tr(
+                "双引擎审计外部进程与本程序（GUI / CLI / 验证终端）对系统级（HKLM）和用户级（HKCU）环境变量的读取行为 · 绝不保存任何变量值",
+                "Dual-engine read audit for external processes and SwitchEnv (GUI / CLI / Verify Terminal) on System (HKLM) & User (HKCU) env · Never stores values",
+            ))
+            .muted();
+        });
+    });
+
+    // Action bar: Pause/Resume, Refresh (with offline 4663 sync), Clear
+    ui.row().w_fill().center().gap(6).children(|ui| {
+        let total_summary = if is_en() {
+            format!(
+                "External: {} · SwitchEnv: {}",
+                app.env_audit_external_total, app.env_audit_self_total
+            )
+        } else {
+            format!(
+                "外部进程 {} 条 · 本程序 {} 条",
+                app.env_audit_external_total, app.env_audit_self_total
+            )
+        };
+        ui.text(total_summary).muted();
+        ui.spacer();
+
+        if app.settings.env_audit_enabled {
+            let is_paused = app.env_audit_status.paused;
+            let pause_lbl = if is_paused {
+                tr("恢复捕获", "Resume Capture")
+            } else {
+                tr("暂停捕获", "Pause Capture")
+            };
+            let pause_btn = ui.button(pause_lbl).small();
+            let pause_btn = if is_paused {
+                pause_btn.primary()
+            } else {
+                pause_btn.ghost()
+            };
+            if pause_btn.clicked() {
+                app.worker
+                    .send(WorkerCommand::SetEnvAuditPaused { paused: !is_paused });
+            }
+        }
+
+        if ui
+            .button(tr("刷新", "Refresh"))
+            .icon(IconName::Refresh)
+            .small()
+            .ghost()
+            .clicked()
+        {
+            app.worker.send(WorkerCommand::LoadEnvAuditLogs {
+                force_offline_sync: true,
+            });
+        }
+
+        if !app.env_audit_logs.is_empty()
+            && ui
+                .button(tr("清空记录", "Clear Logs"))
+                .small()
+                .danger()
+                .ghost()
+                .clicked()
+        {
+            app.worker.send(WorkerCommand::ClearEnvAuditLogs);
+        }
+    });
+
+    // Engine & Elevation Status Banner
+    if !app.settings.env_audit_enabled {
+        let mut enable_now = false;
+        ui.row()
+            .w_fill()
+            .p(10)
+            .gap(10)
+            .rounded(6)
+            .border(1, theme.warning)
+            .items_center()
+            .children(|ui| {
+                ui.badge(tr("已关闭", "Disabled")).warning();
+                ui.text(tr(
+                    "Env 被读审计当前已在设置中关闭，不会记录新的环境变量读取事件。",
+                    "Env Read Audit is currently disabled in Settings. New read events are not being recorded.",
+                ))
+                .w_fill();
+                if ui
+                    .button(tr("立即开启", "Enable Now"))
+                    .primary()
+                    .small()
+                    .clicked()
+                {
+                    enable_now = true;
+                }
+            });
+        if enable_now {
+            app.settings.env_audit_enabled = true;
+            app.worker.send(WorkerCommand::SaveSettings {
+                settings: app.settings.clone(),
+            });
+        }
+    } else if !app.env_audit_status.is_elevated {
+        let mut do_relaunch = false;
+        if compact {
+            ui.column()
+                .w_fill()
+                .p(10)
+                .gap(8)
+                .rounded(6)
+                .border(1, theme.warning)
+                .children(|ui| {
+                    ui.row().gap(6).center().children(|ui| {
+                        ui.badge(tr("普通权限模式", "Standard User")).warning();
+                        ui.text(tr(
+                            "当前仅能记录 SwitchEnv 桌面端与 CLI 自身读取",
+                            "Currently recording SwitchEnv GUI & CLI self-reads only",
+                        ));
+                    });
+                    ui.text(tr(
+                        "监控外部进程（PowerShell、Python、reg、IDE、第三方程序等）实时读取与离线安全审计（4663）需要管理员权限。",
+                        "Monitoring external process reads (PowerShell, Python, reg, IDEs, 3rd-party apps) via Kernel ETW and offline Security Event 4663 requires Administrator privileges.",
+                    ))
+                    .text_sm()
+                    .muted()
+                    .w_fill();
+                    if ui
+                        .button(tr(
+                            "以管理员身份重启并开启全局监控",
+                            "Restart as Admin for System-Wide Audit",
+                        ))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        do_relaunch = true;
+                    }
+                });
+        } else {
+            ui.row()
+                .w_fill()
+                .p(10)
+                .gap(10)
+                .rounded(6)
+                .border(1, theme.warning)
+                .items_center()
+                .children(|ui| {
+                    ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                        ui.row().gap(6).center().children(|ui| {
+                            ui.badge(tr("普通权限模式", "Standard User")).warning();
+                            ui.text(tr(
+                                "当前仅能记录 SwitchEnv 桌面端与 CLI 自身读取",
+                                "Currently recording SwitchEnv GUI & CLI self-reads only",
+                            ));
+                        });
+                        ui.text(tr(
+                            "监控所有外部进程实时读取（内核 ETW）及离线注册表安全审计（Event 4663）需要管理员权限。",
+                            "Monitoring external processes via Kernel ETW and offline Registry SACL (Event 4663) requires Administrator privileges.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
+                    if ui
+                        .button(tr(
+                            "以管理员身份重启并开启全局监控",
+                            "Restart as Admin",
+                        ))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        do_relaunch = true;
+                    }
+                });
+        }
+        if do_relaunch {
+            app.trigger_relaunch_as_admin(ui);
+        }
+    } else {
+        let st = &app.env_audit_status;
+        ui.column()
+            .w_fill()
+            .p(9)
+            .gap(4)
+            .rounded(6)
+            .border(1, theme.border)
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).center().children(|ui| {
+                    if st.paused {
+                        ui.badge(tr("已暂停捕获", "Paused")).warning();
+                    } else if st.etw_running {
+                        ui.badge(tr("全局监控运行中", "System-Wide Active"))
+                            .success();
+                    } else {
+                        ui.badge(tr("管理员模式", "Elevated")).primary();
+                    }
+
+                    let etw_desc = if st.etw_running {
+                        tr("实时内核 ETW：已就绪（精确到变量名 Key）", "Live Kernel ETW: Active (key-level)")
+                    } else {
+                        tr("实时内核 ETW：未运行", "Live Kernel ETW: Inactive")
+                    };
+                    let sacl_desc = if !app.settings.env_audit_sacl_offline {
+                        tr("离线 SACL 审计：已在设置关闭", "Offline SACL 4663: Disabled")
+                    } else if st.sacl_active {
+                        tr("离线 SACL 审计：已激活（退出期间自动兜底）", "Offline SACL 4663: Active")
+                    } else {
+                        tr("离线 SACL 审计：待就绪", "Offline SACL 4663: Pending")
+                    };
+                    ui.text(format!("{}  ·  {}", etw_desc, sacl_desc))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+                });
+
+                if let Some(ref err) = st.etw_error {
+                    ui.text(format!("ETW: {}", err))
+                        .text_sm()
+                        .text_color(theme.danger);
+                }
+                if let Some(ref err) = st.sacl_error {
+                    ui.text(format!("SACL: {}", err))
+                        .text_sm()
+                        .text_color(theme.warning);
+                }
+            });
+    }
+
+    // Filter controls: Origin tabs + Scope tabs + Search input
+    let render_origin_tabs = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
+        ui.row()
+            .p(2)
+            .gap(2)
+            .rounded(6)
+            .border(1, theme.border)
+            .bg(theme.surface)
+            .children(|ui| {
+                let items = [
+                    (EnvAuditOriginFilter::All, tr("全部来源", "All Sources")),
+                    (
+                        EnvAuditOriginFilter::ExternalOnly,
+                        tr("仅外部进程", "External Only"),
+                    ),
+                    (
+                        EnvAuditOriginFilter::SelfOnly,
+                        tr("仅本程序", "SwitchEnv Only"),
+                    ),
+                ];
+                for (f, lbl) in items {
+                    let b = ui.button(lbl).small();
+                    let b = if app.env_audit_origin_filter == f {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    };
+                    if b.clicked() {
+                        app.env_audit_origin_filter = f;
+                    }
+                }
+            });
+    };
+
+    let render_scope_tabs = |app: &mut SwitchEnvApp, ui: &mut Ui<'_>| {
+        ui.row()
+            .p(2)
+            .gap(2)
+            .rounded(6)
+            .border(1, theme.border)
+            .bg(theme.surface)
+            .children(|ui| {
+                let items = [
+                    (EnvAuditScopeFilter::All, tr("全部作用域", "All Scopes")),
+                    (
+                        EnvAuditScopeFilter::SystemOnly,
+                        tr("系统级 (HKLM)", "System (HKLM)"),
+                    ),
+                    (
+                        EnvAuditScopeFilter::UserOnly,
+                        tr("用户级 (HKCU)", "User (HKCU)"),
+                    ),
+                ];
+                for (f, lbl) in items {
+                    let b = ui.button(lbl).small();
+                    let b = if app.env_audit_scope_filter == f {
+                        b.primary()
+                    } else {
+                        b.ghost()
+                    };
+                    if b.clicked() {
+                        app.env_audit_scope_filter = f;
+                    }
+                }
+            });
+    };
+
+    if compact {
+        ui.column().w_fill().gap(6).children(|ui| {
+            render_origin_tabs(app, ui);
+            render_scope_tabs(app, ui);
+            ui.text_input(&mut app.env_audit_search)
+                .icon(IconName::Search)
+                .placeholder(tr(
+                    "搜索进程名 / PID / 变量名 Key / 路径…",
+                    "Filter by process, PID, key name, or path…",
+                ))
+                .small()
+                .w_fill();
+        });
+    } else {
+        ui.row().w_fill().center().gap(8).children(|ui| {
+            render_origin_tabs(app, ui);
+            render_scope_tabs(app, ui);
+            ui.text_input(&mut app.env_audit_search)
+                .icon(IconName::Search)
+                .placeholder(tr(
+                    "搜索进程名 / PID / 变量名 Key / 路径…",
+                    "Filter by process, PID, key name, or path…",
+                ))
+                .small()
+                .w_fill();
+        });
+    }
+
+    let q = app.env_audit_search.trim().to_ascii_lowercase();
+    let filtered: Vec<_> = app
+        .env_audit_logs
+        .iter()
+        .filter(|e| {
+            match app.env_audit_origin_filter {
+                EnvAuditOriginFilter::All => {}
+                EnvAuditOriginFilter::ExternalOnly => {
+                    if e.origin != EnvAccessOrigin::External {
+                        return false;
+                    }
+                }
+                EnvAuditOriginFilter::SelfOnly => {
+                    if !e.origin.is_self() {
+                        return false;
+                    }
+                }
+            }
+            match app.env_audit_scope_filter {
+                EnvAuditScopeFilter::All => {}
+                EnvAuditScopeFilter::SystemOnly => {
+                    if e.scope != EnvScope::System {
+                        return false;
+                    }
+                }
+                EnvAuditScopeFilter::UserOnly => {
+                    if e.scope != EnvScope::User {
+                        return false;
+                    }
+                }
+            }
+            if !q.is_empty() {
+                let pid_s = e.process_id.to_string();
+                let matched = e.process_name.to_ascii_lowercase().contains(&q)
+                    || pid_s.contains(&q)
+                    || e.target_key.to_ascii_lowercase().contains(&q)
+                    || e.process_path.to_ascii_lowercase().contains(&q)
+                    || e.detail.to_ascii_lowercase().contains(&q);
+                if !matched {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    if filtered.is_empty() {
+        ui.empty(tr(
+            "暂无匹配的环境变量读取审计记录",
+            "No matching environment read audit entries",
+        ))
+        .description(tr(
+            "当外部程序或本程序读取系统级（HKLM）或用户级（HKCU）Environment 注册表键时将自动记录在此处。",
+            "Reads against System (HKLM) or User (HKCU) Environment registry keys will appear here automatically.",
+        ));
+        return;
+    }
+
+    // Selected entry detail card at top of table for quick inspection of full executable path & parent PID
+    let selected_entry = app
+        .env_audit_selected_id
+        .as_deref()
+        .and_then(|id| filtered.iter().find(|e| e.id == id))
+        .or_else(|| filtered.first())
+        .cloned();
+
+    if let Some(ref sel) = selected_entry {
+        let full_ts = sel
+            .timestamp
+            .with_timezone(&chrono::Local)
+            .format("%Y/%m/%d %H:%M:%S%.3f")
+            .to_string();
+        let parent_desc = match (sel.parent_pid, sel.parent_name.as_deref()) {
+            (Some(ppid), Some(pname)) if !pname.is_empty() => format!("{} (PID {})", pname, ppid),
+            (Some(ppid), _) => format!("PID {}", ppid),
+            _ => tr("未知 / 已退出", "Unknown / Exited").to_string(),
+        };
+        let hit_desc = if sel.hit {
+            tr("命中 / 成功", "Hit / Success")
+        } else {
+            tr("未设置 / 不存在", "Unset / Not Found")
+        };
+
+        ui.column()
+            .w_fill()
+            .p(10)
+            .gap(4)
+            .rounded(6)
+            .border(1, theme.border)
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.row().w_fill().center().gap(8).children(|ui| {
+                    ui.text(tr("选中记录详情", "Selected Audit Detail"));
+                    ui.badge(sel.channel.label());
+                    ui.spacer();
+                    ui.text(full_ts).text_sm().muted().selectable();
+                });
+
+                let line1 = if is_en() {
+                    format!(
+                        "Process: {} (PID {})   ·   Parent: {}   ·   Scope: {}   ·   Result: {}",
+                        sel.process_name,
+                        sel.process_id,
+                        parent_desc,
+                        sel.scope.label(),
+                        hit_desc
+                    )
+                } else {
+                    format!(
+                        "读取进程：{} (PID {})   ·   父进程：{}   ·   作用域：{}   ·   结果：{}",
+                        sel.process_name,
+                        sel.process_id,
+                        parent_desc,
+                        sel.scope.label(),
+                        hit_desc
+                    )
+                };
+                ui.text(line1).text_sm().selectable();
+
+                let path_line = if is_en() {
+                    format!("Executable Path: {}", sel.process_path)
+                } else {
+                    format!("可执行文件路径：{}", sel.process_path)
+                };
+                ui.text(path_line).text_sm().muted().selectable();
+
+                let target_line = if is_en() {
+                    format!(
+                        "Target Key / Mode: {} ({}, count={})   ·   Context: {}",
+                        sel.target_key,
+                        sel.access_kind.label(),
+                        sel.item_count,
+                        sel.detail
+                    )
+                } else {
+                    format!(
+                        "目标变量 / 方式：{}（{}，计数 {}）   ·   说明：{}",
+                        sel.target_key,
+                        sel.access_kind.label(),
+                        sel.item_count,
+                        sel.detail
+                    )
+                };
+                ui.text(target_line).text_sm().muted().selectable();
+            });
+    }
+
+    let mut next_selected: Option<String> = None;
+
+    ui.column()
+        .w_fill()
+        .rounded(6)
+        .border(1, theme.border)
+        .children(|ui| {
+            if !compact {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(7)
+                    .gap(8)
+                    .bg(theme.surface)
+                    .children(|ui| {
+                        ui.column().w(102).children(|ui| {
+                            ui.text(tr("时间", "Time")).muted();
+                        });
+                        ui.column().w(165).children(|ui| {
+                            ui.text(tr("读取进程", "Process")).muted();
+                        });
+                        ui.column().w(88).children(|ui| {
+                            ui.text(tr("来源", "Origin")).muted();
+                        });
+                        ui.column().w(68).children(|ui| {
+                            ui.text(tr("作用域", "Scope")).muted();
+                        });
+                        ui.column().w_fill().min_w(0).children(|ui| {
+                            ui.text(tr("目标变量 / 读取方式", "Target Key / Mode")).muted();
+                        });
+                        ui.column().w(64).children(|ui| {
+                            ui.text(tr("详情", "Inspect")).muted();
+                        });
+                    });
+            }
+
+            for entry in &filtered {
+                let is_sel = selected_entry
+                    .as_ref()
+                    .is_some_and(|s| s.id == entry.id);
+                let short_ts = entry
+                    .timestamp
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M:%S%.3f")
+                    .to_string();
+                let proc_disp = format!("{} #{}", entry.process_name, entry.process_id);
+                let mode_summary = match entry.access_kind {
+                    EnvAccessKind::Enumerate if entry.item_count > 1 => {
+                        if is_en() {
+                            format!("* · {} ({} calls)", entry.access_kind.label(), entry.item_count)
+                        } else {
+                            format!("* · {}（聚合 {} 次）", entry.access_kind.label(), entry.item_count)
+                        }
+                    }
+                    _ if entry.item_count > 1 => {
+                        if is_en() {
+                            format!(
+                                "{} · {} ({} keys)",
+                                entry.target_key,
+                                entry.access_kind.label(),
+                                entry.item_count
+                            )
+                        } else {
+                            format!(
+                                "{} · {}（{} 键）",
+                                entry.target_key,
+                                entry.access_kind.label(),
+                                entry.item_count
+                            )
+                        }
+                    }
+                    _ => {
+                        let status_tag = if entry.hit {
+                            ""
+                        } else if is_en() {
+                            " [unset]"
+                        } else {
+                            " [未设置]"
+                        };
+                        format!(
+                            "{} · {}{}",
+                            entry.target_key,
+                            entry.access_kind.label(),
+                            status_tag
+                        )
+                    }
+                };
+
+                ui.key(&entry.id, |ui| {
+                    if compact {
+                        let card = ui
+                            .column()
+                            .w_fill()
+                            .px(10)
+                            .py(8)
+                            .gap(5)
+                            .border(1, theme.border);
+                        let card = if is_sel { card.bg(theme.surface) } else { card };
+                        card.children(|ui| {
+                            ui.row().w_fill().center().gap(6).children(|ui| {
+                                ui.text(&proc_disp);
+                                if entry.origin == EnvAccessOrigin::External {
+                                    ui.badge(entry.origin.label()).warning();
+                                } else {
+                                    ui.badge(entry.origin.label());
+                                }
+                                if entry.scope == EnvScope::System {
+                                    ui.badge(entry.scope.label()).primary();
+                                } else {
+                                    ui.badge(entry.scope.label());
+                                }
+                                ui.spacer();
+                                ui.text(&short_ts).text_sm().muted();
+                            });
+                            ui.row().w_fill().center().gap(6).children(|ui| {
+                                ui.text(&mode_summary).text_sm().muted().w_fill();
+                                let btn = ui.button(tr("详情", "Inspect")).small();
+                                let btn = if is_sel { btn.primary() } else { btn.ghost() };
+                                if btn.clicked() {
+                                    next_selected = Some(entry.id.clone());
+                                }
+                            });
+                        });
+                    } else {
+                        let row = ui
+                            .row()
+                            .w_fill()
+                            .px(10)
+                            .py(6)
+                            .gap(8)
+                            .center()
+                            .border(1, theme.border);
+                        let row = if is_sel { row.bg(theme.surface) } else { row };
+                        row.children(|ui| {
+                            ui.column().w(102).children(|ui| {
+                                ui.text(&short_ts).text_sm().muted();
+                            });
+                            ui.column().w(165).min_w(0).children(|ui| {
+                                ui.text(&proc_disp).text_sm();
+                            });
+                            ui.column().w(88).children(|ui| {
+                                if entry.origin == EnvAccessOrigin::External {
+                                    ui.badge(entry.origin.label()).warning();
+                                } else {
+                                    ui.badge(entry.origin.label());
+                                }
+                            });
+                            ui.column().w(68).children(|ui| {
+                                if entry.scope == EnvScope::System {
+                                    ui.badge(tr("系统级", "System")).primary();
+                                } else {
+                                    ui.badge(tr("用户级", "User"));
+                                }
+                            });
+                            ui.column().w_fill().min_w(0).children(|ui| {
+                                ui.text(&mode_summary).text_sm();
+                            });
+                            ui.column().w(64).children(|ui| {
+                                let btn = ui
+                                    .button(if is_sel {
+                                        tr("已选中", "Active")
+                                    } else {
+                                        tr("详情", "View")
+                                    })
+                                    .small();
+                                let btn = if is_sel { btn.primary() } else { btn.ghost() };
+                                if btn.clicked() {
+                                    next_selected = Some(entry.id.clone());
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+        });
+
+    if let Some(sel_id) = next_selected {
+        app.env_audit_selected_id = Some(sel_id);
+    }
+}
+
+// ============================================================================
 // 6. History & Backup Panel (P0-12, 3-column table matching prototype)
 // ============================================================================
 
@@ -2543,152 +3251,584 @@ pub fn render_notes_dialog(ui: &mut Ui<'_>) {
         });
 }
 
+#[derive(Clone, Copy)]
+enum SettingsSecurityAction {
+    OpenMasterPassword,
+    OpenUsbWizard,
+    OpenKeyExport,
+    OpenKeyImport,
+    SwitchToDpapi,
+}
+
 pub fn render_settings_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
     let mut changed = false;
     let mut lang_changed = false;
     let mut do_relaunch_admin = false;
+    let mut sec_action: Option<SettingsSecurityAction> = None;
     let is_elevated = crate::platform::windows::is_process_elevated();
-    let w = dialog_width(ui, 420.0);
+    let w = dialog_width(ui, 470.0);
+    let scroll_h = (ui.window_size().1 - 190.0).clamp(260.0, 500.0);
     let mut selected_lang = app.settings.resolved_language();
 
     ui.dialog("settings_dialog")
         .title(tr("设置", "Settings"))
         .children(|ui| {
-            ui.column().w(w).gap(12).children(|ui| {
-                ui.text(tr("语言 / Language", "Language / 语言"));
-                if ui
-                    .select(
-                        &mut selected_lang,
-                        &[(Language::ZhCn, "简体中文"), (Language::En, "English")],
-                    )
-                    .w_fill()
-                    .changed()
-                {
-                    app.settings.language = Some(selected_lang);
-                    set_language(selected_lang);
-                    changed = true;
-                    lang_changed = true;
-                }
+            ui.column().w(w).gap(10).children(|ui| {
+                ui.scroll().w_fill().h(scroll_h).p(2).children(|ui| {
+                    ui.column().w_fill().gap(10).children(|ui| {
+                        // Top row: Language & Appearance side by side
+                        ui.row().w_fill().gap(10).children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(tr("语言 / Language", "Language / 语言"));
+                                if ui
+                                    .select(
+                                        &mut selected_lang,
+                                        &[(Language::ZhCn, "简体中文"), (Language::En, "English")],
+                                    )
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    app.settings.language = Some(selected_lang);
+                                    set_language(selected_lang);
+                                    changed = true;
+                                    lang_changed = true;
+                                }
+                            });
 
-                ui.text(tr("外观", "Appearance"));
-                if ui
-                    .select(
-                        &mut app.settings.appearance,
-                        &[
-                            (AppearanceSetting::Auto, tr("跟随 Windows", "Follow Windows")),
-                            (AppearanceSetting::Light, tr("浅色", "Light")),
-                            (AppearanceSetting::Dark, tr("深色", "Dark")),
-                        ],
-                    )
-                    .w_fill()
-                    .changed()
-                {
-                    changed = true;
-                }
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(tr("外观", "Appearance"));
+                                if ui
+                                    .select(
+                                        &mut app.settings.appearance,
+                                        &[
+                                            (
+                                                AppearanceSetting::Auto,
+                                                tr("跟随 Windows", "Follow Windows"),
+                                            ),
+                                            (AppearanceSetting::Light, tr("浅色", "Light")),
+                                            (AppearanceSetting::Dark, tr("深色", "Dark")),
+                                        ],
+                                    )
+                                    .w_fill()
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+                        });
 
-                ui.text(tr("点击关闭按钮时", "When Closing Window"));
-                if ui
-                    .select(
-                        &mut app.settings.close_behavior,
-                        &[
-                            (
-                                CloseBehavior::Tray,
-                                tr("收起到系统托盘（推荐）", "Minimize to System Tray (Recommended)"),
-                            ),
-                            (
-                                CloseBehavior::Exit,
-                                tr(
-                                    "退出 SwitchEnv（已应用环境变量保持不变）",
-                                    "Exit SwitchEnv (applied env vars remain active)",
-                                ),
-                            ),
-                        ],
-                    )
-                    .w_fill()
-                    .changed()
-                {
-                    changed = true;
-                }
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(tr("点击关闭按钮时", "When Closing Window"));
+                            if ui
+                                .select(
+                                    &mut app.settings.close_behavior,
+                                    &[
+                                        (
+                                            CloseBehavior::Tray,
+                                            tr(
+                                                "收起到系统托盘（推荐）",
+                                                "Minimize to System Tray (Recommended)",
+                                            ),
+                                        ),
+                                        (
+                                            CloseBehavior::Exit,
+                                            tr(
+                                                "退出 SwitchEnv（已应用环境变量保持不变）",
+                                                "Exit SwitchEnv (applied env vars remain active)",
+                                            ),
+                                        ),
+                                    ],
+                                )
+                                .w_fill()
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
 
-                ui.text(tr("启动选项", "Startup Options"));
-                ui.row().w_fill().center().gap(8).children(|ui| {
-                    if ui
-                        .switch(
-                            &mut app.settings.run_as_admin,
-                            tr("以管理员身份启动", "Run as Administrator"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.spacer();
-                    if is_elevated {
-                        ui.badge(tr("已提权", "Elevated")).success();
-                    }
-                });
-                if app.settings.run_as_admin && !is_elevated {
-                    ui.row().w_fill().center().gap(8).children(|ui| {
-                        ui.text(tr(
-                            "下次启动将自动请求管理员权限",
-                            "Will request admin elevation on next launch",
-                        ))
-                        .muted()
-                        .w_fill();
-                        if ui
-                            .button(tr("立即提权重启", "Restart as Admin"))
-                            .small()
-                            .clicked()
-                        {
-                            do_relaunch_admin = true;
-                        }
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(tr("启动选项", "Startup Options"));
+                            ui.row().w_fill().center().gap(8).children(|ui| {
+                                if ui
+                                    .switch(
+                                        &mut app.settings.run_as_admin,
+                                        tr("以管理员身份启动", "Run as Administrator"),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.spacer();
+                                if is_elevated {
+                                    ui.badge(tr("已提权", "Elevated")).success();
+                                }
+                            });
+                            if app.settings.run_as_admin && !is_elevated {
+                                ui.row().w_fill().center().gap(8).children(|ui| {
+                                    ui.text(tr(
+                                        "下次启动将自动请求管理员权限",
+                                        "Will request admin elevation on next launch",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                    if ui
+                                        .button(tr("立即提权重启", "Restart as Admin"))
+                                        .small()
+                                        .clicked()
+                                    {
+                                        do_relaunch_admin = true;
+                                    }
+                                });
+                            }
+
+                            if ui
+                                .switch(
+                                    &mut app.settings.launch_at_startup,
+                                    tr("开机自动启动", "Launch at Windows Startup"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(tr("命令行工具 (CLI)", "Command-Line Tool (CLI)"));
+                            if ui
+                                .switch(
+                                    &mut app.settings.cli_enabled,
+                                    tr(
+                                        "启用命令行工具（switchenv-cli）",
+                                        "Enable Command-Line Tool (switchenv-cli)",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if app.settings.cli_enabled {
+                                ui.text(tr(
+                                    "已启用：可在终端使用 switchenv-cli list / status / use / off 查询与切换方案（仅显示变量名，不输出变量值）",
+                                    "Enabled: use switchenv-cli list / status / use / off in terminal (displays key names only, never prints values)",
+                                ))
+                                .text_sm()
+                                .muted()
+                                .w_fill();
+                            } else {
+                                ui.text(tr(
+                                    "未启用：命令行工具将拒绝查询与切换操作",
+                                    "Disabled: CLI commands will be rejected until enabled",
+                                ))
+                                .text_sm()
+                                .muted()
+                                .w_fill();
+                            }
+                        });
+
+                        ui.separator();
+
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(tr("Env被读审计", "Env Read Audit"));
+                            if ui
+                                .switch(
+                                    &mut app.settings.env_audit_enabled,
+                                    tr(
+                                        "启用系统级与用户级 Env 被读日志记录",
+                                        "Enable System & User Env Read Audit Logging",
+                                    ),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if app.settings.env_audit_enabled {
+                                if ui
+                                    .switch(
+                                        &mut app.settings.env_audit_sacl_offline,
+                                        tr(
+                                            "启用注册表 SACL 离线审计（退出期间由安全事件 4663 记录，关闭时自动还原）",
+                                            "Enable Registry SACL Offline Audit (Security Event 4663 while exited; auto-restores on disable)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .switch(
+                                        &mut app.settings.env_audit_fold_self_check,
+                                        tr(
+                                            "折叠本程序常规后台冲突自检记录",
+                                            "Hide SwitchEnv routine background conflict checks",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.row().w_fill().center().gap(8).children(|ui| {
+                                    ui.text(tr(
+                                        "最大保留记录条数",
+                                        "Max Retained Audit Entries",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                    if ui
+                                        .select(
+                                            &mut app.settings.env_audit_max_entries,
+                                            &[
+                                                (2000usize, tr("2,000 条", "2,000 entries")),
+                                                (5000usize, tr("5,000 条", "5,000 entries")),
+                                                (10000usize, tr("10,000 条", "10,000 entries")),
+                                                (20000usize, tr("20,000 条", "20,000 entries")),
+                                            ],
+                                        )
+                                        .w(150)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.separator();
+
+                        // Security section: Data Encryption & Unlock Mode (1 / 2 / 3 parallel cards)
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text(tr("数据加密与解锁方式", "Data Encryption & Unlock Mode"));
+                            ui.text(tr(
+                                "三种模式可随时无损切换，无需重加密本地数据库",
+                                "Switch between 3 modes anytime without re-encrypting the database",
+                            ))
+                            .text_sm()
+                            .muted()
+                            .w_fill();
+                        });
+
+                        let is_dpapi = app.key_protection_mode.is_dpapi();
+                        let is_master_password = app.key_protection_mode.is_master_password();
+                        let is_usb_hidden_volume = app.key_protection_mode.is_usb_hidden_volume();
+
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            // Card 1: 1. System Default (DPAPI)
+                            let (c1_border, c1_bg) = if is_dpapi {
+                                (theme.accent, theme.surface)
+                            } else {
+                                (theme.border, theme.background)
+                            };
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(4)
+                                .rounded(6)
+                                .border(1, c1_border)
+                                .bg(c1_bg)
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(tr(
+                                            "1. 系统默认保护（DPAPI）",
+                                            "1. System Default (DPAPI)",
+                                        ));
+                                        if is_dpapi {
+                                            ui.badge(tr("当前启用", "Active")).primary();
+                                        }
+                                        ui.spacer();
+                                        if !is_dpapi && !app.confirm_switch_dpapi {
+                                            if ui
+                                                .button(tr("切换至此", "Use Default"))
+                                                .small()
+                                                .clicked()
+                                            {
+                                                app.confirm_switch_dpapi = true;
+                                            }
+                                        }
+                                    });
+
+                                    ui.text(tr(
+                                        "绑定当前 Windows 账户凭据保护主密钥，登录系统后无感自动解锁。",
+                                        "Binds master key to current Windows user credentials; unlocks automatically.",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+
+                                    if !is_dpapi && app.confirm_switch_dpapi {
+                                        ui.column()
+                                            .w_fill()
+                                            .p(8)
+                                            .gap(6)
+                                            .rounded(6)
+                                            .border(1, theme.warning)
+                                            .bg(theme.surface)
+                                            .children(|ui| {
+                                                ui.text(tr(
+                                                    "确认切回系统默认 DPAPI 模式？切换后在当前 Windows 账号下不再要求验证主密码或插入 U 盘。",
+                                                    "Switch back to default Windows DPAPI mode? Master password or USB key will no longer be required under this account.",
+                                                ))
+                                                .text_sm()
+                                                .w_fill();
+                                                ui.row()
+                                                    .w_fill()
+                                                    .items_center()
+                                                    .gap(6)
+                                                    .children(|ui| {
+                                                        ui.spacer();
+                                                        if ui
+                                                            .button(tr("取消", "Cancel"))
+                                                            .small()
+                                                            .ghost()
+                                                            .clicked()
+                                                        {
+                                                            app.confirm_switch_dpapi = false;
+                                                        }
+                                                        if ui
+                                                            .button(tr("确认切换", "Confirm Switch"))
+                                                            .small()
+                                                            .primary()
+                                                            .clicked()
+                                                        {
+                                                            sec_action = Some(
+                                                                SettingsSecurityAction::SwitchToDpapi,
+                                                            );
+                                                        }
+                                                    });
+                                            });
+                                    }
+                                });
+
+                            // Card 2: 2. Master Password
+                            let (c2_border, c2_bg) = if is_master_password {
+                                (theme.accent, theme.surface)
+                            } else {
+                                (theme.border, theme.background)
+                            };
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(4)
+                                .rounded(6)
+                                .border(1, c2_border)
+                                .bg(c2_bg)
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(tr("2. 主密码加密", "2. Master Password"));
+                                        if is_master_password {
+                                            ui.badge(tr("当前启用", "Active"))
+                                                .primary()
+                                                .icon(IconName::ShieldCheck);
+                                        }
+                                        ui.spacer();
+                                        let mp_lbl = if is_master_password {
+                                            tr("修改密码…", "Change…")
+                                        } else {
+                                            tr("启用主密码…", "Enable…")
+                                        };
+                                        if ui
+                                            .button(mp_lbl)
+                                            .icon(IconName::LockKeyhole)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            sec_action =
+                                                Some(SettingsSecurityAction::OpenMasterPassword);
+                                            ui.close_dialog("settings_dialog");
+                                        }
+                                    });
+
+                                    ui.text(tr(
+                                        "Argon2id + 本机 DPAPI 双重保护；电脑锁屏（Win+L）、睡眠、切换用户或注销重启后需重新验证主密码。",
+                                        "Argon2id + local DPAPI protection; requires password after screen lock (Win+L), sleep, user switch, or sign-out/reboot.",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+
+                                    if let KeyProtectionMode::MasterPassword { hint: Some(h) } =
+                                        &app.key_protection_mode
+                                    {
+                                        if !h.is_empty() {
+                                            let hint_txt = if is_en() {
+                                                format!("Password hint: {}", h)
+                                            } else {
+                                                format!("密码提示：{}", h)
+                                            };
+                                            ui.text(hint_txt).text_sm().muted().w_fill();
+                                        }
+                                    }
+                                });
+
+                            // Card 3: 3. USB Hidden Partition
+                            let (c3_border, c3_bg) = if is_usb_hidden_volume {
+                                (theme.accent, theme.surface)
+                            } else {
+                                (theme.border, theme.background)
+                            };
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(4)
+                                .rounded(6)
+                                .border(1, c3_border)
+                                .bg(c3_bg)
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(6).children(|ui| {
+                                        ui.text(tr(
+                                            "3. U 盘隐藏分区加密",
+                                            "3. USB Hidden Partition",
+                                        ));
+                                        if is_usb_hidden_volume {
+                                            ui.badge(tr("当前启用", "Active"))
+                                                .success()
+                                                .icon(IconName::Usb);
+                                            if app.usb_connected_volume.is_some() {
+                                                ui.badge(tr("已连接", "Connected")).success();
+                                            } else {
+                                                ui.badge(tr("未连接", "Unplugged")).warning();
+                                            }
+                                        }
+                                        ui.spacer();
+                                        let usb_lbl = if is_usb_hidden_volume {
+                                            tr("更换 U 盘…", "Change USB…")
+                                        } else {
+                                            tr("写入 U 盘…", "Provision USB…")
+                                        };
+                                        if ui
+                                            .button(usb_lbl)
+                                            .icon(IconName::Usb)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            sec_action =
+                                                Some(SettingsSecurityAction::OpenUsbWizard);
+                                            ui.close_dialog("settings_dialog");
+                                        }
+                                    });
+
+                                    ui.text(tr(
+                                        "类 1Password 双因子：密钥写入 U 盘无盘符隐藏卷，插入可读、拔出即锁。",
+                                        "1Password-style 2SKD: key stored on hidden USB volume; plug to read, unplug to lock.",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+
+                                    if let KeyProtectionMode::UsbHiddenVolume {
+                                        key_id,
+                                        device_label,
+                                    } = &app.key_protection_mode
+                                    {
+                                        let fid = format_usb_key_id(key_id);
+                                        let dev_info = match device_label.as_deref() {
+                                            Some(lbl) if !lbl.is_empty() => {
+                                                format!("Key ID: {} · {}", fid, lbl)
+                                            }
+                                            _ => format!("Key ID: {}", fid),
+                                        };
+                                        ui.text(dev_info)
+                                            .mono()
+                                            .text_sm()
+                                            .muted()
+                                            .selectable()
+                                            .w_fill();
+                                    }
+                                });
+
+                            // Separate Cross-PC Key & Profile Sync card
+                            ui.column()
+                                .w_fill()
+                                .p(10)
+                                .gap(6)
+                                .rounded(6)
+                                .border(1, theme.border)
+                                .bg(theme.surface)
+                                .children(|ui| {
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.text(tr(
+                                            "跨电脑密钥与方案同步",
+                                            "Cross-PC Key & Profile Sync",
+                                        ));
+                                        ui.text(tr(
+                                            "导出加密密钥包（.swenvkey 或写入 U 盘隐藏卷）到其他电脑配对使用",
+                                            "Export encrypted key bundle (.swenvkey or USB hidden volume) to pair another PC",
+                                        ))
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill();
+                                    });
+
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        if ui
+                                            .button(tr(
+                                                "导出密钥到其他电脑…",
+                                                "Export Key to Another PC…",
+                                            ))
+                                            .icon(IconName::Upload)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            sec_action =
+                                                Some(SettingsSecurityAction::OpenKeyExport);
+                                            ui.close_dialog("settings_dialog");
+                                        }
+                                        if ui
+                                            .button(tr(
+                                                "导入其他电脑密钥…",
+                                                "Import Key from Another PC…",
+                                            ))
+                                            .icon(IconName::Download)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            sec_action =
+                                                Some(SettingsSecurityAction::OpenKeyImport);
+                                            ui.close_dialog("settings_dialog");
+                                        }
+                                    });
+                                });
+                        });
                     });
-                }
+                });
 
-                if ui
-                    .switch(
-                        &mut app.settings.launch_at_startup,
-                        tr("开机自动启动", "Launch at Windows Startup"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-
-                ui.text(tr("命令行工具 (CLI)", "Command-Line Tool (CLI)"));
-                if ui
-                    .switch(
-                        &mut app.settings.cli_enabled,
-                        tr(
-                            "启用命令行工具（switchenv-cli）",
-                            "Enable Command-Line Tool (switchenv-cli)",
-                        ),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-                if app.settings.cli_enabled {
-                    ui.text(tr(
-                        "已启用：可在终端使用 switchenv-cli list / status / use / off 查询与切换方案（仅显示变量名，不输出变量值）",
-                        "Enabled: use switchenv-cli list / status / use / off in terminal (displays key names only, never prints values)",
-                    ))
-                    .muted();
-                } else {
-                    ui.text(tr(
-                        "未启用：命令行工具将拒绝查询与切换操作",
-                        "Disabled: CLI commands will be rejected until enabled",
-                    ))
-                    .muted();
-                }
-
+                // Fixed footer outside scroll area so Close button is never clipped
+                ui.separator();
                 ui.row().w_fill().children(|ui| {
                     ui.spacer();
                     if ui.button(tr("关闭", "Close")).primary().clicked() {
+                        app.confirm_switch_dpapi = false;
                         ui.close_dialog("settings_dialog");
                     }
                 });
             });
         });
+
+    if let Some(action) = sec_action {
+        app.confirm_switch_dpapi = false;
+        match action {
+            SettingsSecurityAction::OpenMasterPassword => {
+                app.begin_master_password_dialog();
+                ui.request_repaint();
+            }
+            SettingsSecurityAction::OpenUsbWizard => {
+                app.begin_usb_wizard();
+                ui.request_repaint();
+            }
+            SettingsSecurityAction::OpenKeyExport => {
+                app.begin_key_transfer(KeyTransferTab::Export);
+                ui.request_repaint();
+            }
+            SettingsSecurityAction::OpenKeyImport => {
+                app.begin_key_transfer(KeyTransferTab::Import);
+                ui.request_repaint();
+            }
+            SettingsSecurityAction::SwitchToDpapi => {
+                app.worker.send(WorkerCommand::SwitchToDpapiMode);
+            }
+        }
+    }
 
     if lang_changed {
         app.sync_tray();
@@ -4097,4 +5237,1576 @@ pub fn render_about_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
                 ui.close_dialog("about_dialog");
             }
         });
+}
+
+// ============================================================================
+// 10. Locked Main View & Multi-Mode Security / USB Wizard / Cross-PC Dialogs
+// ============================================================================
+
+pub fn render_locked_screen(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let (win_w, win_h) = ui.window_size();
+    let card_w = 480.0_f32.min((win_w - 32.0).max(260.0));
+    let top_pad = ((win_h - 420.0) * 0.35).clamp(20.0, 96.0) as u32;
+
+    ui.column()
+        .w_fill()
+        .items_center()
+        .pt(top_pad)
+        .pb(24)
+        .px(16)
+        .children(|ui| {
+            ui.column()
+                .w(card_w)
+                .p(24)
+                .gap(14)
+                .rounded(10)
+                .border(1, theme.border)
+                .bg(theme.surface)
+                .children(|ui| match app.key_protection_mode.clone() {
+                    KeyProtectionMode::MasterPassword { hint } => {
+                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                            ui.icon(IconName::LockKeyhole)
+                                .size(24)
+                                .text_color(theme.accent);
+                            ui.heading(tr("需要验证主密码", "Master Password Required"));
+                        });
+
+                        ui.text(tr(
+                            "电脑锁屏（Win+L）、睡眠、切换用户或注销重启后需重新验证主密码以解锁加密方案库。锁定期间已写入注册表的环境变量保持不变。",
+                            "Master password verification is required after screen lock (Win+L), sleep, user switch, sign-out/reboot, or manual lock to decrypt your profile database. Already-applied registry variables remain active.",
+                        ))
+                        .muted()
+                        .w_fill();
+
+                        if let Some(h) = hint.as_deref().filter(|s| !s.is_empty()) {
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(8)
+                                .gap(8)
+                                .rounded(6)
+                                .border(1, theme.border)
+                                .bg(theme.background)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(IconName::Lightbulb).text_color(theme.warning);
+                                    let txt = if is_en() {
+                                        format!("Password Hint: {}", h)
+                                    } else {
+                                        format!("密码提示：{}", h)
+                                    };
+                                    ui.text(txt).text_sm().w_fill().selectable();
+                                });
+                        }
+
+                        let mut trigger_unlock = false;
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.text(tr("主密码", "Master Password")).muted();
+                            let inp = ui
+                                .text_input(&mut app.lock_password_input)
+                                .password()
+                                .revealable()
+                                .autofocus()
+                                .placeholder(tr("请输入主密码…", "Enter master password…"))
+                                .w_fill();
+                            if inp.submitted()
+                                && !app.lock_password_input.is_empty()
+                                && !app.lock_busy
+                            {
+                                trigger_unlock = true;
+                            }
+                        });
+
+                        if let Some(ref err) = app.lock_error {
+                            ui.alert(err).danger();
+                        }
+
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if app.lock_busy {
+                                ui.spinner().size(16);
+                                ui.text(tr("正在验证并派生密钥…", "Verifying & deriving key…"))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            ui.spacer();
+                            if ui
+                                .button(tr("解锁", "Unlock"))
+                                .icon(IconName::Unlock)
+                                .primary()
+                                .disabled(app.lock_password_input.is_empty() || app.lock_busy)
+                                .clicked()
+                            {
+                                trigger_unlock = true;
+                            }
+                        });
+
+                        if trigger_unlock {
+                            let pwd = app.lock_password_input.clone();
+                            app.lock_busy = true;
+                            app.lock_error = None;
+                            app.worker
+                                .send(WorkerCommand::UnlockWithMasterPassword { password: pwd });
+                        }
+
+                        ui.separator();
+
+                        ui.row().w_fill().items_center().children(|ui| {
+                            if ui
+                                .button(tr(
+                                    "从其他电脑密钥包导入…",
+                                    "Import Key Bundle from Another PC…",
+                                ))
+                                .icon(IconName::Download)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                app.begin_key_transfer(KeyTransferTab::Import);
+                            }
+                        });
+                    }
+                    KeyProtectionMode::UsbHiddenVolume {
+                        key_id,
+                        device_label,
+                    } => {
+                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                            ui.icon(IconName::Usb).size(24).text_color(theme.accent);
+                            ui.heading(tr(
+                                "U 盘硬件钥匙保护已启用 · 请插入钥匙 U 盘",
+                                "USB Hardware Key Enabled · Insert Key USB Drive",
+                            ));
+                        });
+
+                        let fid = format_usb_key_id(&key_id);
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .gap(4)
+                            .rounded(6)
+                            .border(1, theme.border)
+                            .bg(theme.background)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.badge(format!("Key ID: {}", fid)).primary();
+                                    if let Some(lbl) =
+                                        device_label.as_deref().filter(|s| !s.is_empty())
+                                    {
+                                        ui.text(lbl).text_sm().muted().truncate();
+                                    }
+                                });
+                            });
+
+                        ui.text(tr(
+                            "锁定期间已写入注册表的环境变量保持不变。插入绑定的钥匙 U 盘后将自动识别无盘符隐藏卷并立即解锁。",
+                            "Environment variables already written to the registry remain unchanged while locked. Insert the bound USB drive to automatically detect its drive-letterless hidden volume and unlock.",
+                        ))
+                        .muted()
+                        .w_fill();
+
+                        if let Some(ref err) = app.lock_error {
+                            ui.alert(err).danger();
+                        }
+
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            if ui
+                                .button(tr("重新扫描 U 盘", "Rescan USB Drives"))
+                                .icon(IconName::Refresh)
+                                .primary()
+                                .w_fill()
+                                .clicked()
+                            {
+                                app.lock_error = None;
+                                app.worker.send(WorkerCommand::PollHardwareDeviceChange);
+                            }
+
+                            if ui
+                                .button(tr(
+                                    "使用应急恢复码解锁…",
+                                    "Unlock with Emergency Recovery Code…",
+                                ))
+                                .icon(IconName::Key)
+                                .w_fill()
+                                .clicked()
+                            {
+                                app.begin_usb_recovery_dialog();
+                            }
+
+                            if ui
+                                .button(tr(
+                                    "配对其他电脑导出的 U 盘钥匙…",
+                                    "Pair USB Key Exported from Another PC…",
+                                ))
+                                .icon(IconName::Laptop)
+                                .ghost()
+                                .w_fill()
+                                .clicked()
+                            {
+                                app.begin_key_transfer(KeyTransferTab::Import);
+                            }
+                        });
+                    }
+                    KeyProtectionMode::Dpapi => {
+                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                            ui.icon(IconName::Lock).size(24).text_color(theme.warning);
+                            ui.heading(tr("主密钥尚未解锁", "Master Key Locked"));
+                        });
+                        ui.text(tr(
+                            "无法通过当前 Windows DPAPI 凭据自动解密主密钥文件。如果是从其他电脑复制的数据库，请导入对应的密钥迁移包。",
+                            "Could not decrypt the master key file via current Windows DPAPI credentials. If copied from another PC, import the matching key transfer bundle.",
+                        ))
+                        .muted()
+                        .w_fill();
+                        if let Some(ref err) = app.lock_error {
+                            ui.alert(err).danger();
+                        }
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            if ui
+                                .button(tr(
+                                    "从其他电脑密钥包导入…",
+                                    "Import Key Bundle from Another PC…",
+                                ))
+                                .icon(IconName::Download)
+                                .primary()
+                                .clicked()
+                            {
+                                app.begin_key_transfer(KeyTransferTab::Import);
+                            }
+                        });
+                    }
+                });
+        });
+}
+
+pub fn render_master_password_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let is_change = app.key_protection_mode.is_master_password();
+    let title = if is_change {
+        tr("修改主密码", "Change Master Password")
+    } else {
+        tr("启用主密码加密", "Enable Master Password Protection")
+    };
+    let w = dialog_width(ui, 460.0);
+
+    ui.dialog("master_password_dialog")
+        .title(title)
+        .children(|ui| {
+            let mut do_submit = false;
+            let mut do_cancel = false;
+
+            ui.column().w(w).gap(10).children(|ui| {
+                ui.text(tr(
+                    "使用 Argon2id (64 MiB) + 本机 DPAPI 双重派生保护后量子主密钥（无需重新加密数据库）。电脑锁屏（Win+L）、睡眠、切换用户或注销重启后需重新验证主密码，也可随时手动点击「立即锁定」。",
+                    "Protects the post-quantum master key via Argon2id (64 MiB) + local DPAPI without re-encrypting the database. Re-verification is required after screen lock (Win+L), sleep, user switch, sign-out/reboot, or manual lock.",
+                ))
+                .text_sm()
+                .muted()
+                .w_fill();
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(tr("主密码（至少 6 位）", "Master Password (at least 6 characters)"))
+                        .muted();
+                    ui.text_input(&mut app.master_pwd_state.password)
+                        .password()
+                        .revealable()
+                        .autofocus()
+                        .placeholder(tr("输入主密码…", "Enter master password…"))
+                        .w_fill();
+                });
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(tr("确认主密码", "Confirm Master Password")).muted();
+                    let confirm_inp = ui
+                        .text_input(&mut app.master_pwd_state.confirm_password)
+                        .password()
+                        .revealable()
+                        .placeholder(tr("再次输入主密码…", "Re-enter master password…"))
+                        .w_fill();
+                    if confirm_inp.submitted() && !app.master_pwd_state.busy {
+                        do_submit = true;
+                    }
+                });
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(tr(
+                        "密码提示词（可选，锁定界面可见，切勿填入密码本身）",
+                        "Password Hint (optional, visible on lock screen)",
+                    ))
+                    .muted();
+                    ui.text_input(&mut app.master_pwd_state.hint)
+                        .placeholder(tr("例如：常用开发机短语缩写", "e.g., Workstation passphrase hint"))
+                        .w_fill();
+                });
+
+                if let Some(ref err) = app.master_pwd_state.error {
+                    ui.alert(err).danger();
+                }
+
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if app.master_pwd_state.busy {
+                        ui.spinner().size(16);
+                        ui.text(tr("正在派生密钥并更新信封…", "Deriving key & updating envelope…"))
+                            .text_sm()
+                            .muted();
+                    }
+                    ui.spacer();
+                    if ui
+                        .button(tr("取消", "Cancel"))
+                        .disabled(app.master_pwd_state.busy)
+                        .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                    if ui
+                        .button(tr("保存并启用", "Save & Enable"))
+                        .icon(IconName::ShieldCheck)
+                        .primary()
+                        .disabled(app.master_pwd_state.busy)
+                        .clicked()
+                    {
+                        do_submit = true;
+                    }
+                });
+            });
+
+            if do_cancel {
+                app.master_pwd_state.clear_secrets();
+                app.master_pwd_state.error = None;
+                ui.close_dialog("master_password_dialog");
+            } else if do_submit {
+                let pwd_len = app.master_pwd_state.password.chars().count();
+                if pwd_len < MIN_MASTER_PASSWORD_CHARS {
+                    app.master_pwd_state.error = Some(
+                        tr(
+                            "主密码长度至少需要 6 个字符。",
+                            "Master password must be at least 6 characters.",
+                        )
+                        .to_string(),
+                    );
+                } else if app.master_pwd_state.password != app.master_pwd_state.confirm_password {
+                    app.master_pwd_state.error = Some(
+                        tr(
+                            "两次输入的主密码不一致，请重新核对。",
+                            "Passwords do not match. Please check again.",
+                        )
+                        .to_string(),
+                    );
+                } else if !app.master_pwd_state.hint.trim().is_empty()
+                    && app.master_pwd_state.hint.trim() == app.master_pwd_state.password.trim()
+                {
+                    app.master_pwd_state.error = Some(
+                        tr(
+                            "密码提示词不能与主密码相同。",
+                            "Password hint cannot be identical to the master password.",
+                        )
+                        .to_string(),
+                    );
+                } else {
+                    let password = app.master_pwd_state.password.clone();
+                    let hint_trim = app.master_pwd_state.hint.trim().to_string();
+                    let hint = if hint_trim.is_empty() {
+                        None
+                    } else {
+                        Some(hint_trim)
+                    };
+                    app.master_pwd_state.busy = true;
+                    app.master_pwd_state.error = None;
+                    app.worker.send(WorkerCommand::SwitchToMasterPasswordMode {
+                        password,
+                        hint,
+                    });
+                }
+            }
+        });
+}
+
+pub fn render_usb_wizard_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let w = dialog_width(ui, 490.0);
+
+    ui.dialog("usb_wizard_dialog")
+        .title(tr(
+            "写入并绑定 U 盘无盘符隐藏分区钥匙",
+            "Provision & Bind USB Hidden Volume Hardware Key",
+        ))
+        .children(|ui| {
+            let mut close_wizard = false;
+
+            ui.column().w(w).gap(12).children(|ui| {
+                // Step indicator bar
+                let step = app.usb_wizard_state.step;
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    if step == 1 {
+                        ui.badge(tr("1. 选择 USB 磁盘", "1. Select USB Disk")).primary();
+                    } else {
+                        ui.badge(tr("1. 选择 USB 磁盘", "1. Select USB Disk"));
+                    }
+                    ui.text("→").muted();
+                    if step == 2 {
+                        ui.badge(tr("2. 写入隐藏分区", "2. Provision Volume")).primary();
+                    } else {
+                        ui.badge(tr("2. 写入隐藏分区", "2. Provision Volume"));
+                    }
+                    ui.text("→").muted();
+                    if step == 3 {
+                        ui.badge(tr("3. 保存应急恢复码", "3. Save Recovery Code"))
+                            .success();
+                    } else {
+                        ui.badge(tr("3. 保存应急恢复码", "3. Save Recovery Code"));
+                    }
+                });
+
+                match step {
+                    1 => {
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.text(tr(
+                                "请选择用于存放硬件密钥的非系统 U 盘：",
+                                "Select a non-system USB drive to store the hardware key:",
+                            ))
+                            .muted()
+                            .w_fill();
+                            if ui
+                                .button(tr("重新扫描", "Rescan"))
+                                .icon(IconName::Refresh)
+                                .small()
+                                .disabled(app.usb_wizard_state.loading_disks)
+                                .clicked()
+                            {
+                                app.usb_wizard_state.loading_disks = true;
+                                app.usb_wizard_state.error = None;
+                                app.worker.send(WorkerCommand::ScanUsbDisks);
+                            }
+                        });
+
+                        if app.usb_wizard_state.loading_disks {
+                            ui.row()
+                                .w_fill()
+                                .p(18)
+                                .gap(10)
+                                .rounded(8)
+                                .border(1, theme.border)
+                                .bg(theme.surface)
+                                .center()
+                                .children(|ui| {
+                                    ui.spinner().size(18);
+                                    ui.text(tr(
+                                        "正在扫描 USB 磁盘与分区策略…",
+                                        "Scanning USB disks and evaluating partition strategies…",
+                                    ))
+                                    .muted();
+                                });
+                        } else if app.usb_wizard_state.disks.is_empty() {
+                            ui.column()
+                                .w_fill()
+                                .p(16)
+                                .gap(6)
+                                .rounded(8)
+                                .border(1, theme.border)
+                                .bg(theme.surface)
+                                .children(|ui| {
+                                    ui.text(tr(
+                                        "未检测到可用的非系统 USB 磁盘",
+                                        "No eligible non-system USB disk detected",
+                                    ));
+                                    ui.text(tr(
+                                        "请插入容量 >= 64 MB 的可写 U 盘后点击「重新扫描」（系统盘、启动盘与只读介质已被自动安全排除）。",
+                                        "Insert a writable USB flash drive (>= 64 MB) and click \"Rescan\" (system, boot, and read-only disks are safely excluded).",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                });
+                        } else {
+                            let disks_snapshot = app.usb_wizard_state.disks.clone();
+                            ui.scroll()
+                                .w_fill()
+                                .h(230)
+                                .rounded(8)
+                                .border(1, theme.border)
+                                .bg(theme.surface)
+                                .children(|ui| {
+                                    ui.column().w_fill().p(8).gap(8).children(|ui| {
+                                        for (idx, disk) in disks_snapshot.iter().enumerate() {
+                                            let is_sel =
+                                                app.usb_wizard_state.selected_disk_idx == idx;
+                                            let border_c = if is_sel {
+                                                theme.accent
+                                            } else {
+                                                theme.border
+                                            };
+                                            ui.key(("usb_cand", disk.disk_number), |ui| {
+                                                ui.column()
+                                                    .w_fill()
+                                                    .p(10)
+                                                    .gap(6)
+                                                    .rounded(6)
+                                                    .border(1, border_c)
+                                                    .bg(theme.background)
+                                                    .children(|ui| {
+                                                        ui.radio(
+                                                            &mut app
+                                                                .usb_wizard_state
+                                                                .selected_disk_idx,
+                                                            idx,
+                                                            disk.display_title(),
+                                                        );
+                                                        match &disk.strategy {
+                                                            UsbProvisionStrategy::ReuseHiddenVolume { .. } => {
+                                                                ui.row().gap(6).items_center().children(|ui| {
+                                                                    ui.badge(tr(
+                                                                        "复用已有隐藏卷 · 0 UAC",
+                                                                        "Reuse Hidden Volume · 0 UAC",
+                                                                    ))
+                                                                    .success();
+                                                                });
+                                                                ui.text(tr(
+                                                                    "检测到已存在无盘符 SWENVKEY 隐藏卷，直接写入密钥槽，保留盘内全部文件且无需管理员提权。",
+                                                                    "Existing drive-letterless SWENVKEY hidden volume found; writes key slot directly with 0 UAC and keeps all existing files.",
+                                                                ))
+                                                                .text_sm()
+                                                                .muted()
+                                                                .w_fill();
+                                                            }
+                                                            UsbProvisionStrategy::ShrinkTail16Mb {
+                                                                partition_number,
+                                                                ..
+                                                            } => {
+                                                                ui.row().gap(6).items_center().children(|ui| {
+                                                                    ui.badge(tr(
+                                                                        "NTFS 尾部无损划分 16MB（保留原有文件）",
+                                                                        "Non-Destructive 16MB Tail (Keeps Files)",
+                                                                    ))
+                                                                    .primary();
+                                                                });
+                                                                let desc = if *partition_number == 0 {
+                                                                    tr(
+                                                                        "利用磁盘尾部已有未分配空间创建 16MB 无盘符 FAT32 隐藏区（保留原有文件，需 1 次 UAC 授权）。",
+                                                                        "Uses existing trailing unallocated space for a 16MB drive-letterless FAT32 hidden partition (keeps files, 1 UAC prompt).",
+                                                                    )
+                                                                } else {
+                                                                    tr(
+                                                                        "从 NTFS 分区尾部无损压缩划分 16MB 无盘符 FAT32 隐藏区（保留原有文件，需 1 次 UAC 授权）。",
+                                                                        "Shrinks trailing NTFS space by 16MB to create a drive-letterless FAT32 hidden partition (keeps files, 1 UAC prompt).",
+                                                                    )
+                                                                };
+                                                                ui.text(desc).text_sm().muted().w_fill();
+                                                            }
+                                                            UsbProvisionStrategy::RepartitionDualGpt { .. } => {
+                                                                ui.row().gap(6).items_center().children(|ui| {
+                                                                    ui.badge(tr(
+                                                                        "exFAT/FAT32 重建 GPT 双分区（需备份清空数据）",
+                                                                        "Rebuild Dual-GPT Layout (Wipes Existing Files)",
+                                                                    ))
+                                                                    .warning();
+                                                                });
+                                                                ui.text(tr(
+                                                                    "将重建为「前部 exFAT 正常可见数据区 + 尾部 16MB 无盘符隐藏密钥区」（会清空盘内现有文件，需确认已备份 + 1 次 UAC）。",
+                                                                    "Rebuilds drive as front visible exFAT data volume + tail 16MB drive-letterless hidden key volume (erases existing USB files; requires confirmation + 1 UAC).",
+                                                                ))
+                                                                .text_sm()
+                                                                .muted()
+                                                                .w_fill();
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                        }
+                                    });
+                                });
+                        }
+
+                        if let Some(ref err) = app.usb_wizard_state.error {
+                            ui.alert(err).danger();
+                        }
+
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.spacer();
+                            if ui.button(tr("取消", "Cancel")).clicked() {
+                                close_wizard = true;
+                            }
+                            let can_next = !app.usb_wizard_state.loading_disks
+                                && !app.usb_wizard_state.disks.is_empty();
+                            if ui
+                                .button(tr("下一步", "Next"))
+                                .primary()
+                                .disabled(!can_next)
+                                .clicked()
+                            {
+                                app.usb_wizard_state.step = 2;
+                                app.usb_wizard_state.confirm_wipe_checked = false;
+                                app.usb_wizard_state.error = None;
+                            }
+                        });
+                    }
+                    2 => {
+                        let selected_disk = app
+                            .usb_wizard_state
+                            .disks
+                            .get(app.usb_wizard_state.selected_disk_idx)
+                            .cloned();
+
+                        if let Some(disk) = selected_disk {
+                            let is_destructive = disk.strategy.is_destructive();
+
+                            ui.column()
+                                .w_fill()
+                                .p(12)
+                                .gap(8)
+                                .rounded(8)
+                                .border(1, theme.border)
+                                .bg(theme.surface)
+                                .children(|ui| {
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        ui.icon(IconName::HardDrive).text_color(theme.accent);
+                                        ui.text(disk.display_title()).w_fill();
+                                    });
+
+                                    ui.text(tr("目标 U 盘分区布局说明：", "Target USB Partition Layout:"))
+                                        .text_sm()
+                                        .muted();
+                                    ui.text(tr(
+                                        "• 可见数据分区：资源管理器正常显示盘符，日常拷文件互不干扰\n• 尾部 16 MB SWENVKEY 隐藏卷：移除盘符并写入 GPT NO_DRIVE_LETTER 属性，日常免 UAC 通过 Volume GUID 读取密钥槽",
+                                        "• Visible Data Volume: normal drive letter in File Explorer for everyday files\n• Tail 16 MB SWENVKEY Hidden Volume: drive-letterless (GPT NO_DRIVE_LETTER), accessed with 0 UAC via Volume GUID",
+                                    ))
+                                    .text_sm()
+                                    .w_fill();
+
+                                    ui.text(tr(
+                                        "安全顺序保障：只有 U 盘隐藏卷写入并回读校验成功后，才会原子切换本机主密钥；若中途取消 UAC，本机现有加密数据不受任何影响。",
+                                        "Atomic safety guarantee: your local master key is updated only after the USB hidden volume key is written and verified by read-back; cancelling UAC leaves local keys untouched.",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                });
+
+                            if is_destructive {
+                                ui.alert(tr(
+                                    "当前 U 盘采用 exFAT/FAT32 等不可无损缩容的文件系统，重建 GPT 双分区将清空该 U 盘上的现有文件（重建后前部大容量可见分区仍可正常存放文件）。",
+                                    "This USB drive requires rebuilding as a dual-GPT layout, which will erase existing files on this USB drive (the front exFAT data partition remains usable for files afterward).",
+                                ))
+                                .warning();
+
+                                ui.checkbox(
+                                    &mut app.usb_wizard_state.confirm_wipe_checked,
+                                    tr(
+                                        "我已备份该 U 盘内的原有文件，确认重建 GPT 双分区",
+                                        "I have backed up existing files on this USB drive and confirm repartitioning",
+                                    ),
+                                );
+                            }
+
+                            if app.usb_wizard_state.provisioning {
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.spinner().size(16);
+                                    ui.text(tr(
+                                        "正在配置无盘符隐藏分区并写入硬件密钥（如弹出 UAC 请授权）…",
+                                        "Provisioning hidden volume and writing hardware key (approve UAC if prompted)…",
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                            }
+
+                            if let Some(ref err) = app.usb_wizard_state.error {
+                                ui.alert(err).danger();
+                            }
+
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                if ui
+                                    .button(tr("上一步", "Back"))
+                                    .disabled(app.usb_wizard_state.provisioning)
+                                    .clicked()
+                                {
+                                    app.usb_wizard_state.step = 1;
+                                    app.usb_wizard_state.error = None;
+                                }
+                                ui.spacer();
+                                let can_provision = !app.usb_wizard_state.provisioning
+                                    && (!is_destructive
+                                        || app.usb_wizard_state.confirm_wipe_checked);
+                                let exec_btn = ui
+                                    .button(tr("执行写入并启用钥匙", "Provision & Bind Key"))
+                                    .icon(IconName::Usb)
+                                    .disabled(!can_provision);
+                                let exec_btn = if is_destructive {
+                                    exec_btn.danger()
+                                } else {
+                                    exec_btn.primary()
+                                };
+                                if exec_btn.clicked() {
+                                    app.usb_wizard_state.provisioning = true;
+                                    app.usb_wizard_state.error = None;
+                                    app.worker.send(WorkerCommand::ProvisionAndBindUsbKey {
+                                        disk: disk.clone(),
+                                        allow_repartition_wipe: app
+                                            .usb_wizard_state
+                                            .confirm_wipe_checked,
+                                    });
+                                }
+                            });
+                        } else {
+                            app.usb_wizard_state.step = 1;
+                        }
+                    }
+                    _ => {
+                        // Step 3: Highlight and copy one-time emergency recovery code
+                        ui.alert(tr(
+                            "U 盘无盘符隐藏卷硬件钥匙已绑定生效！拔出 U 盘立即锁定，插入自动识别解锁。",
+                            "USB hidden volume hardware key is bound and active! Unplugging locks immediately; inserting unlocks automatically.",
+                        ))
+                        .success();
+
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            ui.badge(format!(
+                                "Key ID: {}",
+                                app.usb_wizard_state.provisioned_key_id
+                            ))
+                            .success();
+                            ui.text(&app.usb_wizard_state.provisioned_volume_guid)
+                                .mono()
+                                .text_sm()
+                                .muted()
+                                .truncate()
+                                .w_fill()
+                                .selectable();
+                        });
+
+                        ui.column()
+                            .w_fill()
+                            .p(14)
+                            .gap(8)
+                            .rounded(8)
+                            .border(1, theme.warning)
+                            .bg(theme.surface)
+                            .children(|ui| {
+                                ui.text(tr(
+                                    "本机应急恢复码（仅展示此一次，U 盘遗失或损坏时唯一恢复凭证）",
+                                    "Emergency Recovery Code (Shown Once — Sole Recovery Credential if USB is Lost)",
+                                ));
+
+                                ui.row()
+                                    .w_fill()
+                                    .p(10)
+                                    .rounded(6)
+                                    .border(1, theme.border)
+                                    .bg(theme.background)
+                                    .center()
+                                    .children(|ui| {
+                                        ui.text(&app.usb_wizard_state.provisioned_recovery_code)
+                                            .mono()
+                                            .selectable();
+                                    });
+
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    let copy_lbl = if app.usb_wizard_state.recovery_copied {
+                                        tr("已复制到剪贴板", "Copied to Clipboard")
+                                    } else {
+                                        tr("一键复制恢复码", "Copy Recovery Code")
+                                    };
+                                    let copy_icon = if app.usb_wizard_state.recovery_copied {
+                                        IconName::ClipboardCheck
+                                    } else {
+                                        IconName::Copy
+                                    };
+                                    if ui.button(copy_lbl).icon(copy_icon).small().clicked() {
+                                        ui.copy_text(
+                                            &app.usb_wizard_state.provisioned_recovery_code,
+                                        );
+                                        app.usb_wizard_state.recovery_copied = true;
+                                    }
+                                    ui.text(tr(
+                                        "请离线保存在密码管理器或纸质备忘中",
+                                        "Save offline in a password manager or safe place",
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                            });
+
+                        ui.checkbox(
+                            &mut app.usb_wizard_state.recovery_saved_checked,
+                            tr(
+                                "我已复制并妥善保存上述应急恢复码",
+                                "I have copied and safely saved the emergency recovery code above",
+                            ),
+                        );
+
+                        ui.row().w_fill().children(|ui| {
+                            ui.spacer();
+                            if ui
+                                .button(tr("完成", "Finish"))
+                                .icon(IconName::Check)
+                                .primary()
+                                .disabled(!app.usb_wizard_state.recovery_saved_checked)
+                                .clicked()
+                            {
+                                close_wizard = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+            if close_wizard && !app.usb_wizard_state.provisioning {
+                app.usb_wizard_state.clear_secrets();
+                app.usb_wizard_state = Default::default();
+                ui.close_dialog("usb_wizard_dialog");
+            }
+        });
+}
+
+pub fn render_usb_recovery_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let w = dialog_width(ui, 470.0);
+
+    ui.dialog("usb_recovery_dialog")
+        .title(tr(
+            "使用应急恢复码解锁",
+            "Unlock with Emergency Recovery Code",
+        ))
+        .children(|ui| {
+            let mut do_unlock = false;
+            let mut do_cancel = false;
+
+            ui.column().w(w).gap(10).children(|ui| {
+                ui.text(tr(
+                    "当绑定的钥匙 U 盘遗失或损坏时，输入绑定本机时生成的应急恢复码（SWENV-XXXX-...）即可恢复主密钥。",
+                    "If your bound USB key drive is lost or damaged, enter the emergency recovery code (SWENV-XXXX-...) generated when binding this PC.",
+                ))
+                .text_sm()
+                .muted()
+                .w_fill();
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text(tr("应急恢复码", "Emergency Recovery Code")).muted();
+                    let inp = ui
+                        .text_input(&mut app.usb_recovery_state.recovery_code)
+                        .autofocus()
+                        .placeholder("SWENV-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
+                        .w_fill();
+                    if inp.submitted()
+                        && !app.usb_recovery_state.recovery_code.trim().is_empty()
+                        && !app.usb_recovery_state.busy
+                    {
+                        do_unlock = true;
+                    }
+                });
+
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text(tr("解锁后操作", "Post-Unlock Action")).muted();
+                    ui.radio(
+                        &mut app.usb_recovery_state.action_mode,
+                        RecoveryPostAction::RebindNewUsb,
+                        tr(
+                            "解锁后换绑新 U 盘（自动打开写入新 U 盘向导）",
+                            "Unlock and bind a new USB drive (opens USB Provisioning Wizard)",
+                        ),
+                    );
+                    ui.radio(
+                        &mut app.usb_recovery_state.action_mode,
+                        RecoveryPostAction::ResetToDpapi,
+                        tr(
+                            "解锁并回退至系统默认 DPAPI 模式",
+                            "Unlock and revert to default Windows DPAPI mode",
+                        ),
+                    );
+                });
+
+                if let Some(ref err) = app.usb_recovery_state.error {
+                    ui.alert(err).danger();
+                }
+
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if app.usb_recovery_state.busy {
+                        ui.spinner().size(16);
+                    }
+                    ui.spacer();
+                    if ui
+                        .button(tr("取消", "Cancel"))
+                        .disabled(app.usb_recovery_state.busy)
+                        .clicked()
+                    {
+                        do_cancel = true;
+                    }
+                    if ui
+                        .button(tr("验证并解锁", "Verify & Unlock"))
+                        .icon(IconName::Unlock)
+                        .primary()
+                        .disabled(
+                            app.usb_recovery_state.recovery_code.trim().is_empty()
+                                || app.usb_recovery_state.busy,
+                        )
+                        .clicked()
+                    {
+                        do_unlock = true;
+                    }
+                });
+            });
+
+            if do_cancel {
+                app.usb_recovery_state.clear_secrets();
+                app.usb_recovery_state.error = None;
+                ui.close_dialog("usb_recovery_dialog");
+            } else if do_unlock {
+                let recovery_code = app.usb_recovery_state.recovery_code.trim().to_string();
+                let reset_to_dpapi =
+                    app.usb_recovery_state.action_mode == RecoveryPostAction::ResetToDpapi;
+                app.usb_recovery_state.busy = true;
+                app.usb_recovery_state.error = None;
+                app.worker.send(WorkerCommand::UnlockWithRecoveryCode {
+                    recovery_code,
+                    reset_to_dpapi,
+                });
+            }
+        });
+}
+
+pub fn render_key_transfer_dialog(app: &mut SwitchEnvApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let w = dialog_width(ui, 490.0);
+
+    ui.dialog("key_transfer_dialog")
+        .title(tr(
+            "跨电脑密钥与方案迁移",
+            "Cross-PC Key & Profile Migration",
+        ))
+        .children(|ui| {
+            let mut do_close = false;
+            let mut trigger_save_swenvkey = false;
+            let mut trigger_open_swenvkey = false;
+
+            if app.is_locked {
+                app.key_transfer_state.tab = KeyTransferTab::Import;
+            }
+
+            let usb_bundles = app.detected_usb_bundles();
+            let has_usb_vol = app.usb_connected_volume.is_some()
+                || !app.detected_usb_hidden_volumes.is_empty();
+            let has_usb_slot = app.has_any_usb_key_slot_attached();
+
+            ui.column().w(w).gap(10).children(|ui| {
+                if !app.is_locked {
+                    ui.tabs(
+                        &mut app.key_transfer_state.tab,
+                        &[
+                            (
+                                KeyTransferTab::Export,
+                                tr("导出密钥到其他电脑", "Export Key to Another PC"),
+                            ),
+                            (
+                                KeyTransferTab::Import,
+                                tr("导入其他电脑密钥", "Import Key from Another PC"),
+                            ),
+                        ],
+                    );
+                } else {
+                    ui.badge(tr(
+                        "锁定态 · 导入其他电脑密钥包并配对本机",
+                        "Locked · Import Key Bundle & Pair This PC",
+                    ))
+                    .primary();
+                }
+
+                match app.key_transfer_state.tab {
+                    KeyTransferTab::Export => {
+                        ui.text(tr(
+                            "将本机后量子主密钥（及可选方案快照）通过传输口令（Argon2id）加密打包，以便在另一台电脑解锁或共用同一把钥匙 U 盘。",
+                            "Encrypts your post-quantum master key (and optional profile snapshot) with an Argon2id transfer passphrase for pairing another PC.",
+                        ))
+                        .text_sm()
+                        .muted()
+                        .w_fill();
+
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .gap(6)
+                            .rounded(6)
+                            .border(1, theme.border)
+                            .bg(theme.surface)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().children(|ui| {
+                                    ui.text(tr("导出目标", "Export Destination")).muted();
+                                    ui.spacer();
+                                    if ui
+                                        .button(tr("刷新 U 盘", "Refresh USB"))
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        app.worker.send(WorkerCommand::PollHardwareDeviceChange);
+                                    }
+                                });
+                                ui.radio(
+                                    &mut app.key_transfer_state.export_target,
+                                    KeyExportTarget::ToUsbHiddenVolume,
+                                    tr(
+                                        "直接写入当前已连接的 U 盘隐藏卷（多电脑共用同一把 U 盘推荐）",
+                                        "Write directly to attached USB hidden volume (Recommended for multi-PC shared USB)",
+                                    ),
+                                )
+                                .disabled(!has_usb_vol);
+
+                                if !has_usb_vol {
+                                    ui.text(tr(
+                                        "（当前未检测到包含隐藏卷的钥匙 U 盘，可先绑定 U 盘或导出为 .swenvkey 文件）",
+                                        "(No attached SwitchEnv USB hidden volume detected; bind a USB drive first or export as .swenvkey)",
+                                    ))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                }
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.export_target,
+                                    KeyExportTarget::ToFile,
+                                    tr(
+                                        "导出为独立密钥包文件（.swenvkey）",
+                                        "Export as standalone encrypted bundle (.swenvkey)",
+                                    ),
+                                );
+                            });
+
+                        if app.key_transfer_state.export_target
+                            == KeyExportTarget::ToUsbHiddenVolume
+                            && !has_usb_vol
+                        {
+                            app.key_transfer_state.export_target = KeyExportTarget::ToFile;
+                        }
+
+                        ui.checkbox(
+                            &mut app.key_transfer_state.include_profiles,
+                            tr(
+                                "同时打包当前全部加密方案快照（推荐）",
+                                "Also bundle a snapshot of all current encrypted profiles (Recommended)",
+                            ),
+                        );
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(tr(
+                                "传输加密口令（至少 6 位）",
+                                "Transfer Passphrase (at least 6 characters)",
+                            ))
+                            .muted();
+                            ui.text_input(&mut app.key_transfer_state.export_passphrase)
+                                .password()
+                                .revealable()
+                                .placeholder(tr("设置一次性传输口令…", "Set transfer passphrase…"))
+                                .w_fill();
+                        });
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(tr("确认传输口令", "Confirm Transfer Passphrase"))
+                                .muted();
+                            ui.text_input(&mut app.key_transfer_state.export_confirm_passphrase)
+                                .password()
+                                .revealable()
+                                .placeholder(tr("再次输入传输口令…", "Re-enter transfer passphrase…"))
+                                .w_fill();
+                        });
+
+                        if let Some(ref ok_msg) = app.key_transfer_state.export_success {
+                            ui.alert(ok_msg).success();
+                        }
+                        if let Some(ref err) = app.key_transfer_state.export_error {
+                            ui.alert(err).danger();
+                        }
+
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if app.key_transfer_state.export_busy {
+                                ui.spinner().size(16);
+                                ui.text(tr("正在加密生成迁移包…", "Encrypting transfer bundle…"))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            ui.spacer();
+                            if ui
+                                .button(tr("关闭", "Close"))
+                                .disabled(app.key_transfer_state.export_busy)
+                                .clicked()
+                            {
+                                do_close = true;
+                            }
+                            let export_lbl = match app.key_transfer_state.export_target {
+                                KeyExportTarget::ToUsbHiddenVolume => {
+                                    tr("加密并写入 U 盘隐藏卷", "Encrypt & Write to USB")
+                                }
+                                KeyExportTarget::ToFile => {
+                                    tr("选择路径并导出 .swenvkey…", "Export .swenvkey…")
+                                }
+                            };
+                            if ui
+                                .button(export_lbl)
+                                .icon(IconName::Upload)
+                                .primary()
+                                .disabled(app.key_transfer_state.export_busy)
+                                .clicked()
+                            {
+                                let len = app.key_transfer_state.export_passphrase.chars().count();
+                                if len < MIN_MASTER_PASSWORD_CHARS {
+                                    app.key_transfer_state.export_error = Some(
+                                        tr(
+                                            "传输口令至少需要 6 个字符。",
+                                            "Transfer passphrase must be at least 6 characters.",
+                                        )
+                                        .to_string(),
+                                    );
+                                } else if app.key_transfer_state.export_passphrase
+                                    != app.key_transfer_state.export_confirm_passphrase
+                                {
+                                    app.key_transfer_state.export_error = Some(
+                                        tr(
+                                            "两次输入的传输口令不一致。",
+                                            "Transfer passphrases do not match.",
+                                        )
+                                        .to_string(),
+                                    );
+                                } else if app.key_transfer_state.export_target
+                                    == KeyExportTarget::ToUsbHiddenVolume
+                                {
+                                    let passphrase =
+                                        app.key_transfer_state.export_passphrase.clone();
+                                    let include_profiles =
+                                        app.key_transfer_state.include_profiles;
+                                    app.key_transfer_state.export_busy = true;
+                                    app.key_transfer_state.export_error = None;
+                                    app.key_transfer_state.export_success = None;
+                                    app.worker.send(WorkerCommand::ExportTransferBundle {
+                                        passphrase,
+                                        include_profiles,
+                                        to_usb_hidden_volume: true,
+                                        file_path: None,
+                                    });
+                                } else {
+                                    app.key_transfer_state.export_error = None;
+                                    trigger_save_swenvkey = true;
+                                }
+                            }
+                        });
+                    }
+                    KeyTransferTab::Import => {
+                        // Source selector: USB hidden volume bundle vs external .swenvkey file
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .gap(6)
+                            .rounded(6)
+                            .border(1, theme.border)
+                            .bg(theme.surface)
+                            .children(|ui| {
+                                ui.row().w_fill().items_center().children(|ui| {
+                                    ui.text(tr("密钥迁移包来源", "Transfer Bundle Source"))
+                                        .muted();
+                                    ui.spacer();
+                                    if ui
+                                        .button(tr("刷新 U 盘", "Refresh USB"))
+                                        .icon(IconName::Refresh)
+                                        .small()
+                                        .ghost()
+                                        .clicked()
+                                    {
+                                        app.worker.send(WorkerCommand::PollHardwareDeviceChange);
+                                    }
+                                });
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.import_source,
+                                    KeyImportSource::FromUsbBundle,
+                                    tr(
+                                        "从已插入 U 盘隐藏卷中的迁移包导入",
+                                        "From transfer bundle on attached USB hidden volume",
+                                    ),
+                                );
+
+                                if app.key_transfer_state.import_source
+                                    == KeyImportSource::FromUsbBundle
+                                {
+                                    if usb_bundles.is_empty() {
+                                        ui.text(tr(
+                                            "未在已插入的 U 盘隐藏卷中发现迁移包（请先在原电脑导出至 U 盘隐藏卷，或改选本地 .swenvkey 文件）。",
+                                            "No transfer bundle found on attached USB hidden volumes (export to USB on source PC first, or browse a .swenvkey file).",
+                                        ))
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill();
+                                    } else {
+                                        if app.key_transfer_state.selected_usb_bundle_idx
+                                            >= usb_bundles.len()
+                                        {
+                                            app.key_transfer_state.selected_usb_bundle_idx = 0;
+                                        }
+                                        let options: Vec<(usize, String)> = usb_bundles
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, b)| {
+                                                let lbl = match b.volume_label.as_deref() {
+                                                    Some(v) if !v.is_empty() => {
+                                                        format!("Key ID: {} ({})", b.formatted_key_id, v)
+                                                    }
+                                                    _ => format!("Key ID: {}", b.formatted_key_id),
+                                                };
+                                                (i, lbl)
+                                            })
+                                            .collect();
+                                        ui.select(
+                                            &mut app.key_transfer_state.selected_usb_bundle_idx,
+                                            &options,
+                                        )
+                                        .w_fill()
+                                        .small();
+                                    }
+                                }
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.import_source,
+                                    KeyImportSource::FromFile,
+                                    tr(
+                                        "从本地 .swenvkey 文件导入",
+                                        "From local .swenvkey bundle file",
+                                    ),
+                                );
+
+                                if app.key_transfer_state.import_source == KeyImportSource::FromFile
+                                {
+                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                        let file_disp = app
+                                            .key_transfer_state
+                                            .import_file_path
+                                            .as_ref()
+                                            .and_then(|p| p.file_name())
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or_else(|| {
+                                                tr("尚未选择文件", "No file selected")
+                                            })
+                                            .to_string();
+                                        ui.text(file_disp)
+                                            .mono()
+                                            .text_sm()
+                                            .truncate()
+                                            .w_fill();
+                                        if ui
+                                            .button(tr("浏览…", "Browse…"))
+                                            .icon(IconName::FolderOpen)
+                                            .small()
+                                            .clicked()
+                                        {
+                                            trigger_open_swenvkey = true;
+                                        }
+                                    });
+                                    if let Some(ref meta) = app.key_transfer_state.import_file_meta
+                                    {
+                                        let meta_line = if is_en() {
+                                            format!(
+                                                "Bundle info: {} profile(s) · {}",
+                                                meta.profile_count,
+                                                if meta.requires_usb_secret {
+                                                    "Bound to USB key"
+                                                } else {
+                                                    "Standalone bundle"
+                                                }
+                                            )
+                                        } else {
+                                            format!(
+                                                "包信息：含 {} 个方案快照 · {}",
+                                                meta.profile_count,
+                                                if meta.requires_usb_secret {
+                                                    "需配合绑定 U 盘钥匙解密"
+                                                } else {
+                                                    "独立密钥迁移包"
+                                                }
+                                            )
+                                        };
+                                        ui.text(meta_line).text_sm().muted().w_fill();
+                                    }
+                                }
+                            });
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(tr("传输解密口令", "Transfer Passphrase")).muted();
+                            ui.text_input(&mut app.key_transfer_state.import_passphrase)
+                                .password()
+                                .revealable()
+                                .placeholder(tr(
+                                    "输入导出该密钥包时设置的口令…",
+                                    "Enter passphrase used during export…",
+                                ))
+                                .w_fill();
+                        });
+
+                        // Target protection mode on THIS computer
+                        let can_bind_usb = has_usb_slot || !usb_bundles.is_empty();
+                        if app.key_transfer_state.import_target_security
+                            == KeyImportSecurityChoice::BindSameUsb
+                            && !can_bind_usb
+                        {
+                            app.key_transfer_state.import_target_security =
+                                KeyImportSecurityChoice::UseDefaultDpapi;
+                        }
+
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .gap(6)
+                            .rounded(6)
+                            .border(1, theme.border)
+                            .bg(theme.surface)
+                            .children(|ui| {
+                                ui.text(tr(
+                                    "导入后在本机采用的加密方式",
+                                    "Protection Mode to Use on This PC",
+                                ))
+                                .muted();
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.import_target_security,
+                                    KeyImportSecurityChoice::BindSameUsb,
+                                    tr(
+                                        "绑定当前同一把 U 盘钥匙（多电脑插拔同一把 U 盘免密解锁）",
+                                        "Bind this attached USB key (plug-and-play unlock across PCs)",
+                                    ),
+                                )
+                                .disabled(!can_bind_usb);
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.import_target_security,
+                                    KeyImportSecurityChoice::SetMasterPassword,
+                                    tr(
+                                        "在本机设置主密码加密（锁屏/睡眠/注销后需验证）",
+                                        "Set a Master Password on this PC (verify after lock/sleep/sign-out)",
+                                    ),
+                                );
+
+                                if app.key_transfer_state.import_target_security
+                                    == KeyImportSecurityChoice::SetMasterPassword
+                                {
+                                    ui.row().w_fill().gap(6).children(|ui| {
+                                        ui.text_input(
+                                            &mut app.key_transfer_state.import_new_master_pwd,
+                                        )
+                                        .password()
+                                        .revealable()
+                                        .small()
+                                        .placeholder(tr("本机主密码(>=6位)", "New master pwd (>=6)"))
+                                        .w_fill();
+                                        ui.text_input(
+                                            &mut app
+                                                .key_transfer_state
+                                                .import_new_master_pwd_confirm,
+                                        )
+                                        .password()
+                                        .revealable()
+                                        .small()
+                                        .placeholder(tr("确认主密码", "Confirm password"))
+                                        .w_fill();
+                                    });
+                                    ui.text_input(
+                                        &mut app.key_transfer_state.import_new_master_hint,
+                                    )
+                                    .small()
+                                    .placeholder(tr("可选密码提示词", "Optional password hint"))
+                                    .w_fill();
+                                }
+
+                                ui.radio(
+                                    &mut app.key_transfer_state.import_target_security,
+                                    KeyImportSecurityChoice::UseDefaultDpapi,
+                                    tr(
+                                        "使用本机系统默认 DPAPI 加密",
+                                        "Use default Windows DPAPI on this PC",
+                                    ),
+                                );
+                            });
+
+                        if app.key_transfer_state.import_source == KeyImportSource::FromUsbBundle {
+                            ui.checkbox(
+                                &mut app.key_transfer_state.delete_usb_bundle_after,
+                                tr(
+                                    "配对成功后擦除 U 盘上的一次性迁移包（保留 U 盘硬件解锁密钥）",
+                                    "Erase one-time transfer bundle from USB after pairing (keeps USB key slot)",
+                                ),
+                            );
+                        }
+
+                        if let Some(ref err) = app.key_transfer_state.import_error {
+                            ui.alert(err).danger();
+                        }
+
+                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                            if app.key_transfer_state.import_busy {
+                                ui.spinner().size(16);
+                                ui.text(tr("正在解密并配对本机密钥…", "Decrypting & pairing key…"))
+                                    .text_sm()
+                                    .muted();
+                            }
+                            ui.spacer();
+                            if ui
+                                .button(tr("取消", "Cancel"))
+                                .disabled(app.key_transfer_state.import_busy)
+                                .clicked()
+                            {
+                                do_close = true;
+                            }
+                            if ui
+                                .button(tr("解密并导入本机", "Decrypt & Import"))
+                                .icon(IconName::Download)
+                                .primary()
+                                .disabled(app.key_transfer_state.import_busy)
+                                .clicked()
+                            {
+                                submit_key_transfer_import(app, &usb_bundles);
+                            }
+                        });
+                    }
+                }
+            });
+
+            if do_close {
+                app.key_transfer_state.clear_secrets();
+                ui.close_dialog("key_transfer_dialog");
+            }
+            if trigger_save_swenvkey {
+                ui.show_file_dialog(
+                    "export_swenvkey_file",
+                    FileDialog::save_file()
+                        .title(tr("保存跨电脑加密密钥迁移包", "Save Cross-PC Encrypted Key Bundle"))
+                        .file_name("switchenv_transfer.swenvkey")
+                        .filter(
+                            tr("SwitchEnv 密钥迁移包", "SwitchEnv Key Bundle"),
+                            &["swenvkey"],
+                        ),
+                );
+            }
+            if trigger_open_swenvkey {
+                ui.show_file_dialog(
+                    "import_swenvkey_file",
+                    FileDialog::open_file()
+                        .title(tr("选择要导入的密钥迁移包", "Select Key Transfer Bundle to Import"))
+                        .filter(
+                            tr("SwitchEnv 密钥迁移包", "SwitchEnv Key Bundle"),
+                            &["swenvkey"],
+                        ),
+                );
+            }
+        });
+}
+
+fn submit_key_transfer_import(
+    app: &mut SwitchEnvApp,
+    usb_bundles: &[crate::ui::DetectedUsbBundleOption],
+) {
+    if app.key_transfer_state.import_passphrase.is_empty() {
+        app.key_transfer_state.import_error = Some(
+            tr("请输入密钥迁移包传输口令。", "Please enter the transfer passphrase.").to_string(),
+        );
+        return;
+    }
+
+    let (from_usb, file_path) = match app.key_transfer_state.import_source {
+        KeyImportSource::FromUsbBundle => {
+            let Some(sel) = usb_bundles.get(app.key_transfer_state.selected_usb_bundle_idx) else {
+                app.key_transfer_state.import_error = Some(
+                    tr(
+                        "未检测到可用的 U 盘隐藏卷迁移包。",
+                        "No USB hidden volume transfer bundle selected.",
+                    )
+                    .to_string(),
+                );
+                return;
+            };
+            (
+                Some((sel.volume_guid_path.clone(), sel.key_id.clone())),
+                None,
+            )
+        }
+        KeyImportSource::FromFile => {
+            let Some(ref path) = app.key_transfer_state.import_file_path else {
+                app.key_transfer_state.import_error = Some(
+                    tr(
+                        "请先选择要导入的 .swenvkey 文件。",
+                        "Please select a .swenvkey file first.",
+                    )
+                    .to_string(),
+                );
+                return;
+            };
+            (None, Some(path.clone()))
+        }
+    };
+
+    let target_mode = match app.key_transfer_state.import_target_security {
+        KeyImportSecurityChoice::UseDefaultDpapi => ImportTargetSecurityMode::Dpapi,
+        KeyImportSecurityChoice::SetMasterPassword => {
+            if app
+                .key_transfer_state
+                .import_new_master_pwd
+                .chars()
+                .count()
+                < MIN_MASTER_PASSWORD_CHARS
+            {
+                app.key_transfer_state.import_error = Some(
+                    tr(
+                        "本机新主密码长度至少需要 6 个字符。",
+                        "New master password on this PC must be at least 6 characters.",
+                    )
+                    .to_string(),
+                );
+                return;
+            }
+            if app.key_transfer_state.import_new_master_pwd
+                != app.key_transfer_state.import_new_master_pwd_confirm
+            {
+                app.key_transfer_state.import_error = Some(
+                    tr(
+                        "两次输入的本机主密码不一致。",
+                        "New master passwords do not match.",
+                    )
+                    .to_string(),
+                );
+                return;
+            }
+            let hint_trim = app
+                .key_transfer_state
+                .import_new_master_hint
+                .trim()
+                .to_string();
+            ImportTargetSecurityMode::MasterPassword {
+                password: app.key_transfer_state.import_new_master_pwd.clone(),
+                hint: if hint_trim.is_empty() {
+                    None
+                } else {
+                    Some(hint_trim)
+                },
+            }
+        }
+        KeyImportSecurityChoice::BindSameUsb => {
+            let (vol_opt, kid_opt, lbl_opt) = if let Some(ref pair) = from_usb {
+                let lbl = usb_bundles
+                    .get(app.key_transfer_state.selected_usb_bundle_idx)
+                    .and_then(|b| b.volume_label.clone());
+                (Some(pair.0.clone()), Some(pair.1.clone()), lbl)
+            } else {
+                (None, None, None)
+            };
+            ImportTargetSecurityMode::BindCurrentUsb {
+                volume_guid_path: vol_opt,
+                key_id: kid_opt,
+                device_label: lbl_opt,
+            }
+        }
+    };
+
+    let passphrase = app.key_transfer_state.import_passphrase.clone();
+    let delete_usb_bundle_after = app.key_transfer_state.import_source
+        == KeyImportSource::FromUsbBundle
+        && app.key_transfer_state.delete_usb_bundle_after;
+
+    app.key_transfer_state.import_busy = true;
+    app.key_transfer_state.import_error = None;
+    app.worker.send(WorkerCommand::ImportTransferBundle {
+        from_usb,
+        file_path,
+        passphrase,
+        target_mode,
+        delete_usb_bundle_after,
+    });
 }

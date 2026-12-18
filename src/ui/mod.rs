@@ -7,29 +7,39 @@ use undo::TextUndoHistory;
 use crate::core::engine::SwitchPlan;
 use crate::core::model::{
     AppSettings, AppearanceSetting, AppliedState, BackupPayload, CloseBehavior, ConflictItem,
-    EnvScope, HistoryActionKind, HistoryEntry, PendingRecovery, Profile, RegType, VarAction,
+    EnvAccessLogEntry, EnvAuditEngineStatus, EnvScope, HistoryActionKind, HistoryEntry,
+    PendingRecovery, Profile, RegType, VarAction,
 };
 use crate::core::parser::{
-    parse_path_text, parse_profile_text_with_path, remove_key_from_text, serialize_actions,
-    sync_path_into_text, toggle_comment_lines, upsert_action_in_text, validate_var_key,
-    ParseErrorKind,
+    format_profile_text, parse_path_text, parse_profile_text_with_path, remove_key_from_text,
+    serialize_actions, sync_path_into_text, toggle_comment_lines, upsert_action_in_text,
+    validate_var_key, ParseErrorKind,
 };
 use crate::core::path::PathPreview;
 use crate::core::transfer::{parse_import_content, serialize_export, ExportFormat};
-use crate::i18n::{is_en, set_language, tr};
+use crate::i18n::{is_en, set_language, tr, Language};
+use crate::platform::audit::env_audit_epoch;
+use crate::platform::usb::{clear_volatile_session_keys, UsbDiskCandidate, UsbHiddenVolumeInfo};
 use crate::platform::windows::{
-    hide_main_window, relaunch_as_admin, restore_main_window, WindowsTray,
+    device_change_epoch, hide_main_window, relaunch_as_admin, restore_main_window,
+    session_lock_epoch, WindowsTray,
 };
 use crate::platform::{TrayEvent, TrayProfileItem, TrayStateSnapshot};
+use crate::storage::key_guard::{
+    format_usb_key_id, inspect_transfer_bundle, KeyProtectionMode, TransferBundleMeta,
+};
 use crate::worker::{
-    EnvViewsSnapshot, RestorePreviewData, WorkerCommand, WorkerEvent, WorkerHandle,
+    EnvViewsSnapshot, RestorePreviewData, SecurityErrorTarget, WorkerCommand, WorkerEvent,
+    WorkerHandle,
 };
 use cpui::{
     App, Appearance, Color, FontSpec, IconName, Key, Options, Rect, Shortcut, Theme, Ui, Window,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use zeroize::Zeroize;
 
 pub const MAIN_WINDOW_TITLE: &str = "SwitchEnv";
 
@@ -40,7 +50,24 @@ pub enum WorkspaceView {
     DiffReview,
     ConflictResolution,
     CurrentEnv,
+    EnvAudit,
     History,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvAuditOriginFilter {
+    #[default]
+    All,
+    ExternalOnly,
+    SelfOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvAuditScopeFilter {
+    #[default]
+    All,
+    SystemOnly,
+    UserOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,12 +234,249 @@ pub enum UpdateCheckState {
     Failed(String),
 }
 
+#[derive(Default)]
+pub struct MasterPasswordDialogState {
+    pub password: String,
+    pub confirm_password: String,
+    pub hint: String,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl MasterPasswordDialogState {
+    pub fn reset(&mut self, current_hint: Option<&str>) {
+        self.clear_secrets();
+        self.hint = current_hint.unwrap_or_default().to_string();
+        self.busy = false;
+        self.error = None;
+    }
+
+    pub fn clear_secrets(&mut self) {
+        self.password.zeroize();
+        self.confirm_password.zeroize();
+    }
+}
+
+pub struct UsbWizardDialogState {
+    pub step: u8,
+    pub loading_disks: bool,
+    pub disks: Vec<UsbDiskCandidate>,
+    pub selected_disk_idx: usize,
+    pub confirm_wipe_checked: bool,
+    pub provisioning: bool,
+    pub provisioned_key_id: String,
+    pub provisioned_recovery_code: String,
+    pub provisioned_volume_guid: String,
+    pub recovery_copied: bool,
+    pub recovery_saved_checked: bool,
+    pub error: Option<String>,
+}
+
+impl Default for UsbWizardDialogState {
+    fn default() -> Self {
+        Self {
+            step: 1,
+            loading_disks: false,
+            disks: Vec::new(),
+            selected_disk_idx: 0,
+            confirm_wipe_checked: false,
+            provisioning: false,
+            provisioned_key_id: String::new(),
+            provisioned_recovery_code: String::new(),
+            provisioned_volume_guid: String::new(),
+            recovery_copied: false,
+            recovery_saved_checked: false,
+            error: None,
+        }
+    }
+}
+
+impl UsbWizardDialogState {
+    pub fn reset_for_scan(&mut self) {
+        self.clear_secrets();
+        self.step = 1;
+        self.loading_disks = true;
+        self.disks.clear();
+        self.selected_disk_idx = 0;
+        self.confirm_wipe_checked = false;
+        self.provisioning = false;
+        self.provisioned_key_id.clear();
+        self.provisioned_volume_guid.clear();
+        self.recovery_copied = false;
+        self.recovery_saved_checked = false;
+        self.error = None;
+    }
+
+    pub fn open_recovery_step(
+        &mut self,
+        formatted_key_id: String,
+        recovery_code: String,
+        volume_guid_path: String,
+    ) {
+        self.clear_secrets();
+        self.step = 3;
+        self.loading_disks = false;
+        self.provisioning = false;
+        self.provisioned_key_id = formatted_key_id;
+        self.provisioned_recovery_code = recovery_code;
+        self.provisioned_volume_guid = volume_guid_path;
+        self.recovery_copied = false;
+        self.recovery_saved_checked = false;
+        self.error = None;
+    }
+
+    pub fn clear_secrets(&mut self) {
+        self.provisioned_recovery_code.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecoveryPostAction {
+    #[default]
+    RebindNewUsb,
+    ResetToDpapi,
+}
+
+#[derive(Default)]
+pub struct UsbRecoveryDialogState {
+    pub recovery_code: String,
+    pub action_mode: RecoveryPostAction,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl UsbRecoveryDialogState {
+    pub fn reset(&mut self) {
+        self.clear_secrets();
+        self.action_mode = RecoveryPostAction::RebindNewUsb;
+        self.busy = false;
+        self.error = None;
+    }
+
+    pub fn clear_secrets(&mut self) {
+        self.recovery_code.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyTransferTab {
+    #[default]
+    Export,
+    Import,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyExportTarget {
+    ToUsbHiddenVolume,
+    #[default]
+    ToFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyImportSource {
+    #[default]
+    FromUsbBundle,
+    FromFile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyImportSecurityChoice {
+    BindSameUsb,
+    SetMasterPassword,
+    #[default]
+    UseDefaultDpapi,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedUsbBundleOption {
+    pub volume_guid_path: String,
+    pub key_id: String,
+    pub formatted_key_id: String,
+    pub volume_label: Option<String>,
+    pub path: PathBuf,
+}
+
+pub struct KeyTransferDialogState {
+    pub tab: KeyTransferTab,
+    pub export_target: KeyExportTarget,
+    pub include_profiles: bool,
+    pub export_passphrase: String,
+    pub export_confirm_passphrase: String,
+    pub export_busy: bool,
+    pub export_error: Option<String>,
+    pub export_success: Option<String>,
+
+    pub import_source: KeyImportSource,
+    pub selected_usb_bundle_idx: usize,
+    pub import_file_path: Option<PathBuf>,
+    pub import_file_meta: Option<TransferBundleMeta>,
+    pub import_passphrase: String,
+    pub import_target_security: KeyImportSecurityChoice,
+    pub import_new_master_pwd: String,
+    pub import_new_master_pwd_confirm: String,
+    pub import_new_master_hint: String,
+    pub delete_usb_bundle_after: bool,
+    pub import_busy: bool,
+    pub import_error: Option<String>,
+}
+
+impl Default for KeyTransferDialogState {
+    fn default() -> Self {
+        Self {
+            tab: KeyTransferTab::Export,
+            export_target: KeyExportTarget::ToFile,
+            include_profiles: true,
+            export_passphrase: String::new(),
+            export_confirm_passphrase: String::new(),
+            export_busy: false,
+            export_error: None,
+            export_success: None,
+            import_source: KeyImportSource::FromUsbBundle,
+            selected_usb_bundle_idx: 0,
+            import_file_path: None,
+            import_file_meta: None,
+            import_passphrase: String::new(),
+            import_target_security: KeyImportSecurityChoice::UseDefaultDpapi,
+            import_new_master_pwd: String::new(),
+            import_new_master_pwd_confirm: String::new(),
+            import_new_master_hint: String::new(),
+            delete_usb_bundle_after: false,
+            import_busy: false,
+            import_error: None,
+        }
+    }
+}
+
+impl KeyTransferDialogState {
+    pub fn clear_secrets(&mut self) {
+        self.export_passphrase.zeroize();
+        self.export_confirm_passphrase.zeroize();
+        self.import_passphrase.zeroize();
+        self.import_new_master_pwd.zeroize();
+        self.import_new_master_pwd_confirm.zeroize();
+    }
+}
+
 pub struct SwitchEnvApp {
     pub worker: WorkerHandle,
     pub tray: Option<Arc<WindowsTray>>,
     pub tray_rx: Receiver<TrayEvent>,
     pub waker_registered: bool,
     pub should_quit: bool,
+    pub relaunching_as_admin: bool,
+
+    // Security, hardware hotplug & Windows session lock state
+    pub last_device_change_epoch: u64,
+    pub last_session_lock_epoch: u64,
+    pub last_env_audit_epoch: u64,
+    pub key_protection_mode: KeyProtectionMode,
+    pub is_locked: bool,
+    pub usb_connected_volume: Option<String>,
+    pub detected_usb_hidden_volumes: Vec<UsbHiddenVolumeInfo>,
+    pub lock_password_input: String,
+    pub lock_error: Option<String>,
+    pub lock_busy: bool,
+    pub confirm_switch_dpapi: bool,
 
     // Core persisted/live state synced from worker
     pub profiles: Vec<Profile>,
@@ -267,6 +531,16 @@ pub struct SwitchEnvApp {
     pub env_views: Option<EnvViewsSnapshot>,
     pub direct_env_form: DirectEnvFormState,
 
+    // Env Read Audit view
+    pub env_audit_logs: Vec<EnvAccessLogEntry>,
+    pub env_audit_external_total: usize,
+    pub env_audit_self_total: usize,
+    pub env_audit_status: EnvAuditEngineStatus,
+    pub env_audit_origin_filter: EnvAuditOriginFilter,
+    pub env_audit_scope_filter: EnvAuditScopeFilter,
+    pub env_audit_search: String,
+    pub env_audit_selected_id: Option<String>,
+
     // Dialog triggers & state
     pub open_notes_dialog: bool,
     pub open_settings_dialog: bool,
@@ -278,12 +552,23 @@ pub struct SwitchEnvApp {
     pub open_var_form_dialog: bool,
     pub open_direct_env_dialog: bool,
     pub open_about_dialog: bool,
+    pub open_master_password_dialog: bool,
+    pub close_master_password_dialog: bool,
+    pub open_usb_wizard_dialog: bool,
+    pub open_usb_recovery_dialog: bool,
+    pub close_usb_recovery_dialog: bool,
+    pub open_key_transfer_dialog: bool,
+    pub close_key_transfer_dialog: bool,
     pub update_state: UpdateCheckState,
     pub restore_preview: Option<RestorePreviewData>,
     pub value_detail: Option<ValueDetailState>,
     pub backup_inspect: Option<BackupInspectState>,
     pub export_state: ExportDialogState,
     pub import_state: ImportDialogState,
+    pub master_pwd_state: MasterPasswordDialogState,
+    pub usb_wizard_state: UsbWizardDialogState,
+    pub usb_recovery_state: UsbRecoveryDialogState,
+    pub key_transfer_state: KeyTransferDialogState,
     pub applied_appearance: Option<AppearanceSetting>,
     pub sidebar_width: f32,
 }
@@ -302,6 +587,18 @@ impl SwitchEnvApp {
             tray_rx,
             waker_registered: false,
             should_quit: false,
+            relaunching_as_admin: false,
+            last_device_change_epoch: device_change_epoch(),
+            last_session_lock_epoch: session_lock_epoch(),
+            last_env_audit_epoch: env_audit_epoch(),
+            key_protection_mode: KeyProtectionMode::Dpapi,
+            is_locked: false,
+            usb_connected_volume: None,
+            detected_usb_hidden_volumes: Vec::new(),
+            lock_password_input: String::new(),
+            lock_error: None,
+            lock_busy: false,
+            confirm_switch_dpapi: false,
             profiles: Vec::new(),
             applied: None,
             conflicts: Vec::new(),
@@ -341,6 +638,14 @@ impl SwitchEnvApp {
             env_search: String::new(),
             env_views: None,
             direct_env_form: DirectEnvFormState::default(),
+            env_audit_logs: Vec::new(),
+            env_audit_external_total: 0,
+            env_audit_self_total: 0,
+            env_audit_status: EnvAuditEngineStatus::default(),
+            env_audit_origin_filter: EnvAuditOriginFilter::All,
+            env_audit_scope_filter: EnvAuditScopeFilter::All,
+            env_audit_search: String::new(),
+            env_audit_selected_id: None,
             open_notes_dialog: false,
             open_settings_dialog: false,
             open_restore_dialog: false,
@@ -351,14 +656,253 @@ impl SwitchEnvApp {
             open_var_form_dialog: false,
             open_direct_env_dialog: false,
             open_about_dialog: false,
+            open_master_password_dialog: false,
+            close_master_password_dialog: false,
+            open_usb_wizard_dialog: false,
+            open_usb_recovery_dialog: false,
+            close_usb_recovery_dialog: false,
+            open_key_transfer_dialog: false,
+            close_key_transfer_dialog: false,
             update_state: UpdateCheckState::Idle,
             restore_preview: None,
             value_detail: None,
             backup_inspect: None,
             export_state: ExportDialogState::default(),
             import_state: ImportDialogState::default(),
+            master_pwd_state: MasterPasswordDialogState::default(),
+            usb_wizard_state: UsbWizardDialogState::default(),
+            usb_recovery_state: UsbRecoveryDialogState::default(),
+            key_transfer_state: KeyTransferDialogState::default(),
             applied_appearance: None,
             sidebar_width: 232.0,
+        }
+    }
+
+    pub fn purge_plaintext_ui_caches(&mut self) {
+        for p in &mut self.profiles {
+            p.raw_text.zeroize();
+            for entry in &mut p.path_entries {
+                entry.zeroize();
+            }
+        }
+        self.profiles.clear();
+        self.applied = None;
+        self.conflicts.clear();
+        self.pending_recovery = None;
+        self.history.clear();
+        self.env_audit_logs.clear();
+        self.env_audit_selected_id = None;
+        self.selected_profile_id = None;
+
+        for (_, mut draft_val) in self.drafts.drain() {
+            draft_val.zeroize();
+        }
+        self.text_histories.clear();
+        self.text_draft.zeroize();
+        self.text_error = None;
+        self.text_status = None;
+        self.var_form.value.zeroize();
+        self.var_form = VarFormState::default();
+        self.selected_var_row = None;
+
+        for entry in &mut self.path_draft {
+            entry.zeroize();
+        }
+        self.path_draft.clear();
+        self.path_text_draft.zeroize();
+        self.path_text_history = TextUndoHistory::default();
+        self.path_input.zeroize();
+        self.path_preview = None;
+
+        self.pending_diff = None;
+        if let Some(ref mut views) = self.env_views {
+            for r in &mut views.effective {
+                r.value.zeroize();
+            }
+            for r in &mut views.system {
+                r.value.zeroize();
+            }
+            for r in &mut views.user {
+                r.value.zeroize();
+            }
+        }
+        self.env_views = None;
+        self.direct_env_form.value.zeroize();
+        self.direct_env_form = DirectEnvFormState::default();
+        self.restore_preview = None;
+        if let Some(ref mut vd) = self.value_detail {
+            vd.key.zeroize();
+            vd.value.zeroize();
+        }
+        self.value_detail = None;
+        self.backup_inspect = None;
+
+        for item in &mut self.export_state.items {
+            if let VarAction::Set { ref mut value, .. } = item.action {
+                value.zeroize();
+            }
+        }
+        for p in &mut self.export_state.path_entries {
+            p.zeroize();
+        }
+        self.export_state = ExportDialogState::default();
+
+        for item in &mut self.import_state.items {
+            if let VarAction::Set { ref mut value, .. } = item.action {
+                value.zeroize();
+            }
+        }
+        for p in &mut self.import_state.path_entries {
+            p.zeroize();
+        }
+        self.import_state = ImportDialogState::default();
+
+        self.master_pwd_state.clear_secrets();
+        self.master_pwd_state = MasterPasswordDialogState::default();
+        self.usb_wizard_state.clear_secrets();
+        self.usb_wizard_state = UsbWizardDialogState::default();
+        self.usb_recovery_state.clear_secrets();
+        self.usb_recovery_state = UsbRecoveryDialogState::default();
+        self.key_transfer_state.clear_secrets();
+        self.key_transfer_state.export_error = None;
+        self.key_transfer_state.export_success = None;
+
+        self.open_notes_dialog = false;
+        self.open_settings_dialog = false;
+        self.open_restore_dialog = false;
+        self.open_export_dialog = false;
+        self.open_import_dialog = false;
+        self.open_value_detail_dialog = false;
+        self.open_backup_view_dialog = false;
+        self.open_var_form_dialog = false;
+        self.open_direct_env_dialog = false;
+        self.open_about_dialog = false;
+        self.open_master_password_dialog = false;
+        self.open_usb_wizard_dialog = false;
+
+        self.new_profile_open = false;
+        self.new_profile_name.clear();
+        self.new_profile_note.clear();
+        self.new_profile_error = None;
+        self.renaming_profile_id = None;
+        self.rename_name.clear();
+        self.lock_password_input.zeroize();
+        self.view = WorkspaceView::ProfileEditor;
+    }
+
+    pub fn detected_usb_bundles(&self) -> Vec<DetectedUsbBundleOption> {
+        let mut out = Vec::new();
+        for vol in &self.detected_usb_hidden_volumes {
+            for path in &vol.transfer_bundle_paths {
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = fname.to_ascii_lowercase();
+                if !(lower.starts_with("transfer_") && lower.ends_with(".swenvkey")) {
+                    continue;
+                }
+                let raw_kid = &fname[9..fname.len() - 9];
+                let norm = crate::platform::usb::normalize_key_id(raw_kid);
+                if norm.is_empty() {
+                    continue;
+                }
+                out.push(DetectedUsbBundleOption {
+                    volume_guid_path: vol.volume_guid_path.clone(),
+                    formatted_key_id: format_usb_key_id(&norm),
+                    key_id: norm,
+                    volume_label: vol.volume_label.clone(),
+                    path: path.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn has_any_usb_key_slot_attached(&self) -> bool {
+        self.usb_connected_volume.is_some()
+            || self
+                .detected_usb_hidden_volumes
+                .iter()
+                .any(|v| !v.key_ids.is_empty() || v.has_switchenv_dir)
+    }
+
+    pub fn begin_master_password_dialog(&mut self) {
+        let cur_hint = match &self.key_protection_mode {
+            KeyProtectionMode::MasterPassword { hint } => hint.as_deref(),
+            _ => None,
+        };
+        self.master_pwd_state.reset(cur_hint);
+        self.open_master_password_dialog = true;
+    }
+
+    pub fn begin_usb_wizard(&mut self) {
+        self.usb_wizard_state.reset_for_scan();
+        self.worker.send(WorkerCommand::ScanUsbDisks);
+        self.open_usb_wizard_dialog = true;
+    }
+
+    pub fn begin_usb_recovery_dialog(&mut self) {
+        self.usb_recovery_state.reset();
+        self.open_usb_recovery_dialog = true;
+    }
+
+    pub fn begin_key_transfer(&mut self, requested_tab: KeyTransferTab) {
+        self.key_transfer_state.clear_secrets();
+        let tab = if self.is_locked {
+            KeyTransferTab::Import
+        } else {
+            requested_tab
+        };
+        let has_usb_vol = self.usb_connected_volume.is_some()
+            || !self.detected_usb_hidden_volumes.is_empty();
+        let bundles = self.detected_usb_bundles();
+        let has_usb_bundles = !bundles.is_empty();
+        let has_usb_slot = self.has_any_usb_key_slot_attached();
+
+        self.key_transfer_state = KeyTransferDialogState {
+            tab,
+            export_target: if has_usb_vol {
+                KeyExportTarget::ToUsbHiddenVolume
+            } else {
+                KeyExportTarget::ToFile
+            },
+            include_profiles: true,
+            import_source: if has_usb_bundles {
+                KeyImportSource::FromUsbBundle
+            } else {
+                KeyImportSource::FromFile
+            },
+            import_target_security: if has_usb_bundles || has_usb_slot {
+                KeyImportSecurityChoice::BindSameUsb
+            } else {
+                KeyImportSecurityChoice::UseDefaultDpapi
+            },
+            ..KeyTransferDialogState::default()
+        };
+        self.worker.send(WorkerCommand::PollHardwareDeviceChange);
+        self.open_key_transfer_dialog = true;
+    }
+
+    pub fn load_swenvkey_import_file(&mut self, path: PathBuf) {
+        match std::fs::read(&path).and_then(|bytes| {
+            inspect_transfer_bundle(&bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
+            Ok(meta) => {
+                if meta.requires_usb_secret && self.has_any_usb_key_slot_attached() {
+                    self.key_transfer_state.import_target_security =
+                        KeyImportSecurityChoice::BindSameUsb;
+                }
+                self.key_transfer_state.import_file_path = Some(path);
+                self.key_transfer_state.import_file_meta = Some(meta);
+                self.key_transfer_state.import_source = KeyImportSource::FromFile;
+                self.key_transfer_state.import_error = None;
+            }
+            Err(e) => {
+                self.key_transfer_state.import_file_path = None;
+                self.key_transfer_state.import_file_meta = None;
+                self.key_transfer_state.import_error = Some(e.to_string());
+            }
         }
     }
 
@@ -493,6 +1037,14 @@ impl SwitchEnvApp {
         let Some(ref tray) = self.tray else {
             return;
         };
+        if self.is_locked {
+            tray.update_state(TrayStateSnapshot {
+                status_text: tr("SwitchEnv · 已锁定", "SwitchEnv · Locked").to_string(),
+                profiles: Vec::new(),
+                has_active: false,
+            });
+            return;
+        }
         let status_text = if !self.conflicts.is_empty() {
             tr("存在外部冲突", "External conflict detected").to_string()
         } else if let Some(ref a) = self.applied {
@@ -530,19 +1082,30 @@ impl SwitchEnvApp {
                     self.worker.send(WorkerCommand::RefreshStatus);
                 }
                 TrayEvent::SwitchProfile(id) => {
-                    self.worker.send(WorkerCommand::PreviewOrSwitchProfile {
-                        profile_id: id,
-                        allow_quick_switch: true,
-                        from_tray: true,
-                    });
+                    if !self.is_locked {
+                        self.worker.send(WorkerCommand::PreviewOrSwitchProfile {
+                            profile_id: id,
+                            allow_quick_switch: true,
+                            from_tray: true,
+                        });
+                    } else {
+                        restore_main_window(MAIN_WINDOW_TITLE);
+                        ui.focus_window();
+                    }
                 }
                 TrayEvent::Deactivate => {
-                    self.worker.send(WorkerCommand::DeactivateActive {
-                        allow_quick_switch: true,
-                        from_tray: true,
-                    });
+                    if !self.is_locked {
+                        self.worker.send(WorkerCommand::DeactivateActive {
+                            allow_quick_switch: true,
+                            from_tray: true,
+                        });
+                    } else {
+                        restore_main_window(MAIN_WINDOW_TITLE);
+                        ui.focus_window();
+                    }
                 }
                 TrayEvent::ExitApp => {
+                    clear_volatile_session_keys();
                     self.should_quit = true;
                     if let Some(ref tray) = self.tray {
                         tray.shutdown();
@@ -560,22 +1123,60 @@ impl SwitchEnvApp {
                     broadcast_warning,
                     select_profile_id,
                 } => {
-                    self.profiles = snapshot.profiles;
-                    self.applied = snapshot.applied;
-                    self.conflicts = snapshot.conflicts;
-                    self.pending_recovery = snapshot.pending_recovery;
-                    self.history = snapshot.history;
                     if let Some(lang) = snapshot.settings.language {
                         set_language(lang);
                     }
                     self.settings = snapshot.settings;
-                    self.read_only_error = snapshot.read_only_error;
+                    self.key_protection_mode = snapshot.key_protection_mode;
+                    self.is_locked = snapshot.is_locked;
+                    self.usb_connected_volume = snapshot.usb_connected_volume;
+                    self.detected_usb_hidden_volumes = snapshot.detected_usb_hidden_volumes;
+                    self.confirm_switch_dpapi = false;
+                    self.lock_busy = false;
+
                     if let Some(n) = notice {
                         self.status_notice = Some(n);
                     }
                     self.broadcast_warning = broadcast_warning;
                     self.error_banner = None;
                     self.pending_diff = None;
+
+                    if self.is_locked {
+                        self.purge_plaintext_ui_caches();
+                        for dlg in [
+                            "settings_dialog",
+                            "restore_dialog",
+                            "export_dialog",
+                            "import_dialog",
+                            "value_detail_dialog",
+                            "backup_view_dialog",
+                            "var_form_dialog",
+                            "direct_env_dialog",
+                            "master_password_dialog",
+                            "usb_wizard_dialog",
+                            "notes_dialog",
+                            "about_dialog",
+                        ] {
+                            ui.close_dialog(dlg);
+                        }
+                        self.lock_error = None;
+                        self.sync_tray();
+                        continue;
+                    }
+
+                    self.lock_password_input.zeroize();
+                    self.lock_error = None;
+                    self.profiles = snapshot.profiles;
+                    self.applied = snapshot.applied;
+                    self.conflicts = snapshot.conflicts;
+                    self.pending_recovery = snapshot.pending_recovery;
+                    self.history = snapshot.history;
+                    self.read_only_error = snapshot.read_only_error;
+                    if self.env_audit_logs.is_empty() {
+                        self.worker.send(WorkerCommand::LoadEnvAuditLogs {
+                            force_offline_sync: false,
+                        });
+                    }
 
                     if let Some(pid) = select_profile_id {
                         self.drafts.remove(&pid);
@@ -645,6 +1246,24 @@ impl SwitchEnvApp {
                 WorkerEvent::EnvViewsLoaded { views } => {
                     self.env_views = Some(views);
                 }
+                WorkerEvent::EnvAuditLogsLoaded {
+                    entries,
+                    external_total,
+                    self_total,
+                    status,
+                } => {
+                    let keep_sel = self
+                        .env_audit_selected_id
+                        .as_deref()
+                        .is_some_and(|id| entries.iter().any(|e| e.id == id));
+                    if !keep_sel {
+                        self.env_audit_selected_id = entries.first().map(|e| e.id.clone());
+                    }
+                    self.env_audit_logs = entries;
+                    self.env_audit_external_total = external_total;
+                    self.env_audit_self_total = self_total;
+                    self.env_audit_status = status;
+                }
                 WorkerEvent::RestorePreviewReady { data } => {
                     self.restore_preview = Some(data);
                     self.open_restore_dialog = true;
@@ -657,6 +1276,116 @@ impl SwitchEnvApp {
                     Ok(info) => self.update_state = UpdateCheckState::Loaded(info),
                     Err(err) => self.update_state = UpdateCheckState::Failed(err),
                 },
+                WorkerEvent::UsbVolumesRefreshed {
+                    usb_connected_volume,
+                    detected_usb_hidden_volumes,
+                } => {
+                    self.usb_connected_volume = usb_connected_volume;
+                    self.detected_usb_hidden_volumes = detected_usb_hidden_volumes;
+                }
+                WorkerEvent::UsbDisksLoaded(res) => {
+                    self.usb_wizard_state.loading_disks = false;
+                    match res {
+                        Ok(disks) => {
+                            self.usb_wizard_state.disks = disks;
+                            if self.usb_wizard_state.selected_disk_idx
+                                >= self.usb_wizard_state.disks.len()
+                            {
+                                self.usb_wizard_state.selected_disk_idx = 0;
+                            }
+                            self.usb_wizard_state.error = None;
+                        }
+                        Err(e) => {
+                            self.usb_wizard_state.disks.clear();
+                            self.usb_wizard_state.selected_disk_idx = 0;
+                            self.usb_wizard_state.error = Some(e);
+                        }
+                    }
+                }
+                WorkerEvent::UsbKeyProvisioned {
+                    formatted_key_id,
+                    recovery_code,
+                    volume_guid_path,
+                } => {
+                    self.usb_wizard_state.open_recovery_step(
+                        formatted_key_id,
+                        recovery_code,
+                        volume_guid_path,
+                    );
+                }
+                WorkerEvent::MasterPasswordConfigured => {
+                    self.master_pwd_state.clear_secrets();
+                    self.master_pwd_state.busy = false;
+                    self.master_pwd_state.error = None;
+                    self.close_master_password_dialog = true;
+                }
+                WorkerEvent::RecoveryUnlockSucceeded {
+                    open_usb_rebind_wizard,
+                } => {
+                    self.usb_recovery_state.clear_secrets();
+                    self.usb_recovery_state.busy = false;
+                    self.usb_recovery_state.error = None;
+                    self.close_usb_recovery_dialog = true;
+                    if open_usb_rebind_wizard {
+                        self.begin_usb_wizard();
+                    }
+                }
+                WorkerEvent::TransferBundleExported { target_display } => {
+                    self.key_transfer_state.clear_secrets();
+                    self.key_transfer_state.export_busy = false;
+                    self.key_transfer_state.export_error = None;
+                    self.key_transfer_state.export_success = Some(if is_en() {
+                        format!("Encrypted transfer bundle saved to: {}", target_display)
+                    } else {
+                        format!("加密密钥迁移包已保存至：{}", target_display)
+                    });
+                }
+                WorkerEvent::TransferBundleImported {
+                    imported_profiles: _,
+                    recovery_info,
+                } => {
+                    self.key_transfer_state.clear_secrets();
+                    self.key_transfer_state.import_busy = false;
+                    self.key_transfer_state.import_error = None;
+                    self.close_key_transfer_dialog = true;
+                    if let Some((formatted_key_id, recovery_code, volume_guid_path)) = recovery_info
+                    {
+                        self.usb_wizard_state.open_recovery_step(
+                            formatted_key_id,
+                            recovery_code,
+                            volume_guid_path,
+                        );
+                        self.open_usb_wizard_dialog = true;
+                    }
+                }
+                WorkerEvent::SecurityError { target, message } => match target {
+                    SecurityErrorTarget::LockScreen => {
+                        self.lock_busy = false;
+                        self.lock_error = Some(message);
+                    }
+                    SecurityErrorTarget::MasterPasswordDialog => {
+                        self.master_pwd_state.busy = false;
+                        self.master_pwd_state.error = Some(message);
+                    }
+                    SecurityErrorTarget::UsbWizardDialog => {
+                        self.usb_wizard_state.loading_disks = false;
+                        self.usb_wizard_state.provisioning = false;
+                        self.usb_wizard_state.error = Some(message);
+                    }
+                    SecurityErrorTarget::UsbRecoveryDialog => {
+                        self.usb_recovery_state.busy = false;
+                        self.usb_recovery_state.error = Some(message);
+                    }
+                    SecurityErrorTarget::KeyTransferExport => {
+                        self.key_transfer_state.export_busy = false;
+                        self.key_transfer_state.export_success = None;
+                        self.key_transfer_state.export_error = Some(message);
+                    }
+                    SecurityErrorTarget::KeyTransferImport => {
+                        self.key_transfer_state.import_busy = false;
+                        self.key_transfer_state.import_error = Some(message);
+                    }
+                },
                 WorkerEvent::Error {
                     message,
                     open_window,
@@ -665,7 +1394,9 @@ impl SwitchEnvApp {
                         restore_main_window(MAIN_WINDOW_TITLE);
                         ui.focus_window();
                     }
-                    if self.view == WorkspaceView::ProfileEditor
+                    if self.is_locked {
+                        self.lock_error = Some(message);
+                    } else if self.view == WorkspaceView::ProfileEditor
                         && self.editor_mode == EditorMode::Text
                     {
                         self.text_error = Some(message);
@@ -806,7 +1537,48 @@ impl SwitchEnvApp {
         });
     }
 
+    pub fn format_text_draft(&mut self) {
+        let formatted = format_profile_text(&self.text_draft);
+        let changed = formatted != self.text_draft;
+        if changed {
+            self.text_draft = formatted;
+            self.record_text_edit(true);
+        }
+        match parse_profile_text_with_path(&self.text_draft) {
+            Ok(_) => {
+                self.text_error = None;
+                let dirty = self.is_selected_dirty();
+                let status = match (changed, dirty) {
+                    (true, true) => {
+                        tr("已自动格式化 · 有未保存的改动", "Formatted · Unsaved changes")
+                    }
+                    (false, true) => tr(
+                        "格式已规范 · 有未保存的改动",
+                        "Already formatted · Unsaved changes",
+                    ),
+                    (true, false) => tr("已自动格式化", "Auto-formatted"),
+                    (false, false) => tr("格式已规范", "Already formatted"),
+                };
+                self.text_status = Some(status.to_string());
+            }
+            Err(errs) => {
+                let msg = errs
+                    .into_iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.text_status = None;
+                self.text_error = Some(msg);
+            }
+        }
+    }
+
     pub fn save_text_draft(&mut self) {
+        let formatted = format_profile_text(&self.text_draft);
+        if formatted != self.text_draft {
+            self.text_draft = formatted;
+            self.record_text_edit(true);
+        }
         match parse_profile_text_with_path(&self.text_draft) {
             Ok(parsed) => {
                 self.text_error = None;
@@ -824,6 +1596,7 @@ impl SwitchEnvApp {
                     .map(|e| e.to_string())
                     .collect::<Vec<_>>()
                     .join("\n");
+                self.text_status = None;
                 self.text_error = Some(msg);
             }
         }
@@ -963,6 +1736,7 @@ impl SwitchEnvApp {
     pub fn trigger_relaunch_as_admin(&mut self, ui: &mut Ui<'_>) {
         match relaunch_as_admin() {
             Ok(()) => {
+                self.relaunching_as_admin = true;
                 self.should_quit = true;
                 if let Some(ref tray) = self.tray {
                     tray.shutdown();
@@ -1274,6 +2048,31 @@ impl App for SwitchEnvApp {
             self.waker_registered = true;
         }
 
+        // Poll WM_DEVICECHANGE epoch for zero-polling USB hardware key hotplug detection
+        let cur_device_epoch = device_change_epoch();
+        if cur_device_epoch != self.last_device_change_epoch {
+            self.last_device_change_epoch = cur_device_epoch;
+            self.worker.send(WorkerCommand::PollHardwareDeviceChange);
+        }
+
+        // Fallback check for Windows session lock / sleep / user-switch / sign-out epoch
+        let cur_session_lock_epoch = session_lock_epoch();
+        if cur_session_lock_epoch != self.last_session_lock_epoch {
+            self.last_session_lock_epoch = cur_session_lock_epoch;
+            self.worker.send(WorkerCommand::AutoLockOnSessionChange);
+        }
+
+        // Live wake check for newly recorded environment read audit logs (ETW / SACL / CLI / GUI)
+        let cur_audit_epoch = env_audit_epoch();
+        if cur_audit_epoch != self.last_env_audit_epoch {
+            self.last_env_audit_epoch = cur_audit_epoch;
+            if !self.is_locked {
+                self.worker.send(WorkerCommand::LoadEnvAuditLogs {
+                    force_offline_sync: false,
+                });
+            }
+        }
+
         self.drain_events(ui);
 
         // Apply appearance setting dynamically
@@ -1287,62 +2086,73 @@ impl App for SwitchEnvApp {
             self.applied_appearance = Some(self.settings.appearance);
         }
 
-        // Undo / Redo shortcuts in Profile Text mode & Path Text mode
-        if !self.new_profile_open && self.renaming_profile_id.is_none() {
-            let undo_pressed = ui.shortcut_pressed(Shortcut::command('z'));
-            let redo_pressed = ui.shortcut_pressed(Shortcut::command('y'))
-                || ui.shortcut_pressed(Shortcut::command('z').shift());
-            if undo_pressed {
-                if self.view == WorkspaceView::ProfileEditor
-                    && self.editor_mode == EditorMode::Text
+        if !self.is_locked {
+            // Undo / Redo shortcuts in Profile Text mode & Path Text mode
+            if !self.new_profile_open && self.renaming_profile_id.is_none() {
+                let undo_pressed = ui.shortcut_pressed(Shortcut::command('z'));
+                let redo_pressed = ui.shortcut_pressed(Shortcut::command('y'))
+                    || ui.shortcut_pressed(Shortcut::command('z').shift());
+                if undo_pressed {
+                    if self.view == WorkspaceView::ProfileEditor
+                        && self.editor_mode == EditorMode::Text
+                    {
+                        self.undo_text_draft();
+                    } else if self.view == WorkspaceView::PathEditor
+                        && self.path_mode == PathEditMode::Text
+                    {
+                        self.undo_path_text_draft();
+                    }
+                } else if redo_pressed {
+                    if self.view == WorkspaceView::ProfileEditor
+                        && self.editor_mode == EditorMode::Text
+                    {
+                        self.redo_text_draft();
+                    } else if self.view == WorkspaceView::PathEditor
+                        && self.path_mode == PathEditMode::Text
+                    {
+                        self.redo_path_text_draft();
+                    }
+                }
+            }
+
+            // Ctrl+/ shortcut in Profile Text mode & Path Text mode
+            if ui.shortcut_pressed(Shortcut::command('/')) {
+                if self.view == WorkspaceView::ProfileEditor && self.editor_mode == EditorMode::Text
                 {
-                    self.undo_text_draft();
+                    self.toggle_text_comments();
                 } else if self.view == WorkspaceView::PathEditor
                     && self.path_mode == PathEditMode::Text
                 {
-                    self.undo_path_text_draft();
-                }
-            } else if redo_pressed {
-                if self.view == WorkspaceView::ProfileEditor
-                    && self.editor_mode == EditorMode::Text
-                {
-                    self.redo_text_draft();
-                } else if self.view == WorkspaceView::PathEditor
-                    && self.path_mode == PathEditMode::Text
-                {
-                    self.redo_path_text_draft();
+                    self.toggle_path_text_comments();
                 }
             }
-        }
 
-        // Ctrl+/ shortcut in Profile Text mode & Path Text mode
-        if ui.shortcut_pressed(Shortcut::command('/')) {
-            if self.view == WorkspaceView::ProfileEditor && self.editor_mode == EditorMode::Text {
-                self.toggle_text_comments();
-            } else if self.view == WorkspaceView::PathEditor
-                && self.path_mode == PathEditMode::Text
-            {
-                self.toggle_path_text_comments();
+            // Shift+Alt+F shortcut in Profile Text mode
+            if ui.shortcut_pressed(Shortcut::new('f').shift().alt()) {
+                if self.view == WorkspaceView::ProfileEditor && self.editor_mode == EditorMode::Text
+                {
+                    self.format_text_draft();
+                }
             }
-        }
 
-        // Escape key layering matching prototype lines 2983-2992
-        if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
-            if self.renaming_profile_id.is_some() {
-                self.renaming_profile_id = None;
-                self.sidebar_error = None;
-            } else if self.direct_env_form.open {
-                self.direct_env_form = DirectEnvFormState::default();
-            } else if self.var_form.open {
-                self.var_form = VarFormState::default();
-            } else if self.new_profile_open {
-                self.new_profile_open = false;
-                self.new_profile_error = None;
-            } else if self.view == WorkspaceView::DiffReview {
-                self.pending_diff = None;
-                self.view = WorkspaceView::ProfileEditor;
-            } else if self.view == WorkspaceView::PathEditor {
-                self.view = WorkspaceView::ProfileEditor;
+            // Escape key layering matching prototype lines 2983-2992
+            if ui.shortcut_pressed(Shortcut::new(Key::Escape)) {
+                if self.renaming_profile_id.is_some() {
+                    self.renaming_profile_id = None;
+                    self.sidebar_error = None;
+                } else if self.direct_env_form.open {
+                    self.direct_env_form = DirectEnvFormState::default();
+                } else if self.var_form.open {
+                    self.var_form = VarFormState::default();
+                } else if self.new_profile_open {
+                    self.new_profile_open = false;
+                    self.new_profile_error = None;
+                } else if self.view == WorkspaceView::DiffReview {
+                    self.pending_diff = None;
+                    self.view = WorkspaceView::ProfileEditor;
+                } else if self.view == WorkspaceView::PathEditor {
+                    self.view = WorkspaceView::ProfileEditor;
+                }
             }
         }
 
@@ -1351,6 +2161,7 @@ impl App for SwitchEnvApp {
             ui.open_dialog("notes_dialog");
         }
         if std::mem::take(&mut self.open_settings_dialog) {
+            self.confirm_switch_dpapi = false;
             ui.open_dialog("settings_dialog");
         }
         if std::mem::take(&mut self.open_restore_dialog) {
@@ -1377,6 +2188,27 @@ impl App for SwitchEnvApp {
         if std::mem::take(&mut self.open_about_dialog) {
             ui.open_dialog("about_dialog");
         }
+        if std::mem::take(&mut self.close_master_password_dialog) {
+            ui.close_dialog("master_password_dialog");
+        }
+        if std::mem::take(&mut self.open_master_password_dialog) {
+            ui.open_dialog("master_password_dialog");
+        }
+        if std::mem::take(&mut self.close_usb_recovery_dialog) {
+            ui.close_dialog("usb_recovery_dialog");
+        }
+        if std::mem::take(&mut self.open_usb_recovery_dialog) {
+            ui.open_dialog("usb_recovery_dialog");
+        }
+        if std::mem::take(&mut self.close_key_transfer_dialog) {
+            ui.close_dialog("key_transfer_dialog");
+        }
+        if std::mem::take(&mut self.open_key_transfer_dialog) {
+            ui.open_dialog("key_transfer_dialog");
+        }
+        if std::mem::take(&mut self.open_usb_wizard_dialog) {
+            ui.open_dialog("usb_wizard_dialog");
+        }
 
         // Handle import/export native file dialog results
         if let Some([path]) = ui.file_dialog_result("import_config_file") {
@@ -1387,12 +2219,132 @@ impl App for SwitchEnvApp {
             let p = path.clone();
             self.write_export_to_path(&p);
         }
+        if let Some([path]) = ui.file_dialog_result("import_swenvkey_file") {
+            let p = path.clone();
+            self.load_swenvkey_import_file(p);
+        }
+        if let Some([path]) = ui.file_dialog_result("export_swenvkey_file") {
+            let dest = path.clone();
+            let passphrase = self.key_transfer_state.export_passphrase.clone();
+            let include_profiles = self.key_transfer_state.include_profiles;
+            self.key_transfer_state.export_busy = true;
+            self.key_transfer_state.export_error = None;
+            self.key_transfer_state.export_success = None;
+            self.worker.send(WorkerCommand::ExportTransferBundle {
+                passphrase,
+                include_profiles,
+                to_usb_hidden_volume: false,
+                file_path: Some(dest),
+            });
+        }
 
         let theme = ui.theme();
         let border_col = theme.border;
         let rail_bg = theme.surface;
         let (win_w, _) = ui.window_size();
         let narrow = win_w < 680.0;
+
+        if self.is_locked {
+            ui.column().w_fill().h_fill().children(|ui| {
+                // Locked Top Bar: retains title, locked badge, and language/theme controls
+                let mut selected_lang = self.settings.resolved_language();
+                let mut prefs_changed = false;
+                let mut lang_changed = false;
+
+                ui.row()
+                    .w_fill()
+                    .px(if narrow { 10 } else { 16 })
+                    .py(7)
+                    .gap(8)
+                    .bg(rail_bg)
+                    .border(1, border_col)
+                    .center()
+                    .children(|ui| {
+                        ui.icon(IconName::Shield).text_color(theme.accent);
+                        ui.text(MAIN_WINDOW_TITLE);
+                        ui.badge(tr("已锁定", "Locked"))
+                            .warning()
+                            .icon(IconName::Lock);
+                        ui.spacer();
+
+                        if ui
+                            .select(
+                                &mut selected_lang,
+                                &[(Language::ZhCn, "简体中文"), (Language::En, "English")],
+                            )
+                            .w(112)
+                            .small()
+                            .changed()
+                        {
+                            self.settings.language = Some(selected_lang);
+                            set_language(selected_lang);
+                            prefs_changed = true;
+                            lang_changed = true;
+                        }
+
+                        if !narrow {
+                            if ui
+                                .select(
+                                    &mut self.settings.appearance,
+                                    &[
+                                        (
+                                            AppearanceSetting::Auto,
+                                            tr("外观：跟随系统", "Theme: Auto"),
+                                        ),
+                                        (AppearanceSetting::Light, tr("外观：浅色", "Theme: Light")),
+                                        (AppearanceSetting::Dark, tr("外观：深色", "Theme: Dark")),
+                                    ],
+                                )
+                                .w(136)
+                                .small()
+                                .changed()
+                            {
+                                prefs_changed = true;
+                            }
+                        }
+                    });
+
+                if lang_changed {
+                    self.sync_tray();
+                }
+                if prefs_changed {
+                    self.worker.send(WorkerCommand::SaveSettings {
+                        settings: self.settings.clone(),
+                    });
+                }
+
+                // Centered Lock Screen Body
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    views::render_locked_screen(self, ui);
+                });
+
+                // Locked Footer
+                ui.row()
+                    .w_fill()
+                    .px(14)
+                    .py(7)
+                    .gap(8)
+                    .bg(rail_bg)
+                    .border(1, border_col)
+                    .center()
+                    .children(|ui| {
+                        paint_dot(ui, 7.0, theme.warning);
+                        let footer_msg = self.status_notice.clone().unwrap_or_else(|| {
+                            tr(
+                                "加密数据库已锁定 · 已写入注册表的环境变量保持不变",
+                                "Encrypted database locked · Applied registry variables remain intact",
+                            )
+                            .to_string()
+                        });
+                        ui.text(footer_msg).muted().selectable();
+                    });
+            });
+
+            views::render_usb_recovery_dialog(self, ui);
+            views::render_key_transfer_dialog(self, ui);
+            views::render_usb_wizard_dialog(self, ui);
+            return;
+        }
 
         // Root vertical layout: Top Bar + Split Body + Footer Bar
         ui.column().w_fill().h_fill().children(|ui| {
@@ -1406,6 +2358,68 @@ impl App for SwitchEnvApp {
                 .border(1, border_col)
                 .center()
                 .children(|ui| {
+                    // Security protection status badge & quick lock action
+                    match &self.key_protection_mode {
+                        KeyProtectionMode::Dpapi => {}
+                        KeyProtectionMode::MasterPassword { .. } => {
+                            ui.badge(if narrow {
+                                tr("主密码", "Password")
+                            } else {
+                                tr("主密码保护", "Master Password")
+                            })
+                            .primary()
+                            .icon(IconName::ShieldCheck);
+                            if ui
+                                .button(tr("立即锁定", "Lock"))
+                                .icon(IconName::Lock)
+                                .small()
+                                .ghost()
+                                .clicked()
+                            {
+                                self.worker.send(WorkerCommand::ManualLockSession);
+                            }
+                        }
+                        KeyProtectionMode::UsbHiddenVolume { key_id, .. } => {
+                            if self.usb_connected_volume.is_some() {
+                                let fid = format_usb_key_id(key_id);
+                                let badge_txt = if narrow {
+                                    tr("U盘钥匙在线", "USB Key Online").to_string()
+                                } else if is_en() {
+                                    format!("USB Key Online ({})", fid)
+                                } else {
+                                    format!("U盘钥匙在线 ({})", fid)
+                                };
+                                ui.badge(badge_txt).success().icon(IconName::Usb);
+                            } else {
+                                ui.badge(if narrow {
+                                    tr("待换绑U盘", "Rebind USB")
+                                } else {
+                                    tr("应急解锁 · 待换绑U盘", "Recovery · Rebind USB")
+                                })
+                                .warning()
+                                .icon(IconName::Warning);
+                                if ui
+                                    .button(tr("绑定新 U 盘", "Bind New USB"))
+                                    .icon(IconName::Usb)
+                                    .small()
+                                    .primary()
+                                    .clicked()
+                                {
+                                    self.begin_usb_wizard();
+                                }
+                                if ui
+                                    .button(tr("立即锁定", "Lock"))
+                                    .icon(IconName::Lock)
+                                    .small()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    self.worker.send(WorkerCommand::ManualLockSession);
+                                }
+                            }
+                        }
+                    }
+
                     ui.spacer();
 
                     // Active status text (hidden on narrow windows per prototype @media <=680px)
@@ -1432,6 +2446,28 @@ impl App for SwitchEnvApp {
                         } else {
                             ui.text(tr("当前未启用方案", "No active profile")).muted();
                         }
+                    }
+
+                    let audit_active = self.view == WorkspaceView::EnvAudit;
+                    let audit_btn = ui
+                        .button(tr("Env被读审计", "Env Read Audit"))
+                        .icon(IconName::ShieldCheck)
+                        .small();
+                    let audit_btn = if narrow {
+                        audit_btn.icon_only()
+                    } else {
+                        audit_btn
+                    };
+                    let audit_btn = if audit_active {
+                        audit_btn.primary()
+                    } else {
+                        audit_btn.ghost()
+                    };
+                    if audit_btn.clicked() {
+                        self.view = WorkspaceView::EnvAudit;
+                        self.worker.send(WorkerCommand::LoadEnvAuditLogs {
+                            force_offline_sync: true,
+                        });
                     }
 
                     let history_active = self.view == WorkspaceView::History;
@@ -1549,6 +2585,7 @@ impl App for SwitchEnvApp {
                                         views::render_conflict_resolution(self, ui)
                                     }
                                     WorkspaceView::CurrentEnv => views::render_current_env(self, ui),
+                                    WorkspaceView::EnvAudit => views::render_env_audit(self, ui),
                                     WorkspaceView::History => views::render_history(self, ui),
                                 }
                             });
@@ -1635,16 +2672,24 @@ impl App for SwitchEnvApp {
         views::render_var_form_dialog(self, ui);
         views::render_direct_env_dialog(self, ui);
         views::render_about_dialog(self, ui);
+        views::render_master_password_dialog(self, ui);
+        views::render_usb_wizard_dialog(self, ui);
+        views::render_usb_recovery_dialog(self, ui);
+        views::render_key_transfer_dialog(self, ui);
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
         if self.should_quit {
+            if !self.relaunching_as_admin {
+                clear_volatile_session_keys();
+            }
             return true;
         }
         if self.settings.close_behavior == CloseBehavior::Tray && self.tray.is_some() {
             hide_main_window(MAIN_WINDOW_TITLE);
             false
         } else {
+            clear_volatile_session_keys();
             if let Some(ref tray) = self.tray {
                 tray.shutdown();
             }

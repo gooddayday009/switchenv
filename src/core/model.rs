@@ -357,7 +357,15 @@ pub enum CloseBehavior {
     Exit,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_audit_max_entries() -> usize {
+    5000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub appearance: AppearanceSetting,
     pub close_behavior: CloseBehavior,
@@ -369,12 +377,176 @@ pub struct AppSettings {
     pub launch_at_startup: bool,
     #[serde(default)]
     pub cli_enabled: bool,
+    #[serde(default = "default_true")]
+    pub env_audit_enabled: bool,
+    #[serde(default = "default_true")]
+    pub env_audit_sacl_offline: bool,
+    #[serde(default = "default_true")]
+    pub env_audit_fold_self_check: bool,
+    #[serde(default = "default_audit_max_entries")]
+    pub env_audit_max_entries: usize,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            appearance: AppearanceSetting::default(),
+            close_behavior: CloseBehavior::default(),
+            language: None,
+            run_as_admin: false,
+            launch_at_startup: false,
+            cli_enabled: false,
+            env_audit_enabled: true,
+            env_audit_sacl_offline: true,
+            env_audit_fold_self_check: true,
+            env_audit_max_entries: default_audit_max_entries(),
+        }
+    }
 }
 
 impl AppSettings {
     pub fn resolved_language(&self) -> Language {
         self.language.unwrap_or_else(crate::i18n::current_language)
     }
+
+    pub fn normalized_audit_max_entries(&self) -> usize {
+        self.env_audit_max_entries.clamp(200, 50_000)
+    }
+}
+
+/// Who initiated an environment read operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvAccessOrigin {
+    External,
+    SelfGui,
+    SelfCli,
+    SelfTerminal,
+}
+
+impl EnvAccessOrigin {
+    pub fn is_self(self) -> bool {
+        !matches!(self, EnvAccessOrigin::External)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvAccessOrigin::External => tr("外部进程", "External"),
+            EnvAccessOrigin::SelfGui => tr("本程序 GUI", "SwitchEnv GUI"),
+            EnvAccessOrigin::SelfCli => tr("本程序 CLI", "SwitchEnv CLI"),
+            EnvAccessOrigin::SelfTerminal => tr("验证终端", "Verify Terminal"),
+        }
+    }
+}
+
+/// How the environment read event was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvAccessCaptureChannel {
+    SelfHook,
+    KernelEtw,
+    OfflineSacl,
+}
+
+impl EnvAccessCaptureChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvAccessCaptureChannel::SelfHook => tr("应用内记录", "In-App Hook"),
+            EnvAccessCaptureChannel::KernelEtw => tr("实时内核 ETW", "Live Kernel ETW"),
+            EnvAccessCaptureChannel::OfflineSacl => tr("离线安全审计", "Offline SACL 4663"),
+        }
+    }
+}
+
+/// Granularity / operation kind of an environment read event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvAccessKind {
+    SingleKey,
+    Enumerate,
+    EnvBlock,
+    RegistryAudit,
+}
+
+impl EnvAccessKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            EnvAccessKind::SingleKey => tr("单键读取", "Query Key"),
+            EnvAccessKind::Enumerate => tr("全量枚举", "Enumerate"),
+            EnvAccessKind::EnvBlock => tr("环境块构建", "Env Block"),
+            EnvAccessKind::RegistryAudit => tr("键级读取审计", "Key Read Audit"),
+        }
+    }
+}
+
+/// Metadata-only audit entry for a System or User environment read event.
+/// Never stores any environment variable value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvAccessLogEntry {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    pub scope: EnvScope,
+    pub origin: EnvAccessOrigin,
+    pub channel: EnvAccessCaptureChannel,
+    pub access_kind: EnvAccessKind,
+    /// Accessed variable name(s), or "*" for full enumeration / key-level audit.
+    pub target_key: String,
+    /// Aggregated read count (e.g., number of enumerated values within a burst).
+    pub item_count: u32,
+    pub process_id: u32,
+    pub process_name: String,
+    pub process_path: String,
+    pub parent_pid: Option<u32>,
+    pub parent_name: Option<String>,
+    /// True if the read succeeded / hit an existing value; false if missing or denied.
+    pub hit: bool,
+    /// Status code or operation context (never contains secret values).
+    pub detail: String,
+    /// True if triggered by SwitchEnv's own periodic/snapshot conflict check.
+    pub is_background_check: bool,
+    /// Optional Windows Security Event Log RecordID for idempotent offline deduplication.
+    pub event_record_id: Option<u64>,
+}
+
+/// Plaintext persisted runtime metadata for the audit subsystem (usable even while DB secrets are locked).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvAuditPersistedMeta {
+    pub enabled: bool,
+    pub sacl_offline: bool,
+    pub fold_self_check: bool,
+    pub max_entries: usize,
+    pub last_security_record_id: u64,
+    pub sacl_configured_by_app: bool,
+    pub prev_audit_registry_flags: Option<u32>,
+    pub prev_user_sacl_sddl: Option<String>,
+    pub prev_system_sacl_sddl: Option<String>,
+}
+
+impl Default for EnvAuditPersistedMeta {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sacl_offline: true,
+            fold_self_check: true,
+            max_entries: default_audit_max_entries(),
+            last_security_record_id: 0,
+            sacl_configured_by_app: false,
+            prev_audit_registry_flags: None,
+            prev_user_sacl_sddl: None,
+            prev_system_sacl_sddl: None,
+        }
+    }
+}
+
+/// Live status of the dual-engine environment read audit monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvAuditEngineStatus {
+    pub enabled: bool,
+    pub paused: bool,
+    pub is_elevated: bool,
+    pub etw_running: bool,
+    pub etw_error: Option<String>,
+    pub sacl_enabled_setting: bool,
+    pub sacl_active: bool,
+    pub sacl_error: Option<String>,
+    pub last_offline_sync_count: usize,
 }
 
 /// Live status of the environment switcher.

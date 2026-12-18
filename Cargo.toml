@@ -1,6 +1,6 @@
 [package]
 name = "switchenv"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 default-run = "switchenv"
 description = "Windows desktop environment variable profile switcher"
@@ -22,23 +22,32 @@ sha3 = "0.10"
 hkdf = "0.12"
 getrandom = "0.2"
 zeroize = "1"
+argon2 = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_EventLog",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
